@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.2](https://github.com/jraylan/wslc-socket/compare/v1.1.1...v1.1.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* decode wslc network output as Docker networks ([ecc3ea7](https://github.com/jraylan/wslc-socket/commit/ecc3ea7d201b7224911002b504cf2fd9d9bfc6e9))
+* grant the service user access to objects wslc creates ([eedd13f](https://github.com/jraylan/wslc-socket/commit/eedd13f558b233bfe860f5f994aaa0a18212fb6a))
+* pass list filters to wslc and refuse container rename ([b47e84a](https://github.com/jraylan/wslc-socket/commit/b47e84a5f3fd508913d0d03c47c51256a28e87a9))
+* report image sizes and answer /system/df in the current API shape ([7d8229f](https://github.com/jraylan/wslc-socket/commit/7d8229f1afd0787bddb5b4fb138e417def8d77c0))
+
 ## [1.1.1](https://github.com/jraylan/wslc-socket/compare/v1.1.0...v1.1.1) (2026-12-04)
 
 
