@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/jraylan/wslc-socket/compare/v1.1.0...v1.1.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* report wslc version and build info in /version ([f48947d](https://github.com/jraylan/wslc-socket/commit/f48947df6521e60102f93d83bd7206ac48b132ca))
+
 ## [1.1.0](https://github.com/jraylan/wslc-socket/compare/v1.0.0...v1.1.0) (2026-12-04)
 
 
