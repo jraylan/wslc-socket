@@ -1,0 +1,447 @@
+package api
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jraylan/wsl3-socket/common"
+)
+
+var apiHeader = map[string]string{
+	"Api-Version":         API_VERSION,
+	"Build-Version":       BUILD_VERSION,
+	"Cache-Control":       CACHE_CONTROL,
+	"Docker-Experimental": DOCKER_EXPERIMENTAL,
+	"Pragma":              PRAGMA,
+	"Swarm":               SWARM,
+}
+
+func writeDefaultHeader(w func(string, string)) {
+	for k := range apiHeader {
+		w(k, apiHeader[k])
+	}
+}
+
+// dockerStdioFrame wraps payload with the Docker stream multiplex header:
+//
+//	[1B stream type][3B zero][4B big-endian length][payload]
+//
+// streamType: 1=stdout, 2=stderr.
+func dockerStdioFrame(streamType byte, payload []byte) []byte {
+	hdr := make([]byte, 8)
+	hdr[0] = streamType
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(payload)))
+	return append(hdr, payload...)
+}
+
+// isHexID reports whether s is a 64-character lowercase hex string, which
+// is the shape of Docker container/image IDs.
+func isHexID(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseJSONLines parses either a JSON array or newline-delimited JSON
+// objects from a wslc `ls --format json` output buffer.
+func parseJSONLines(out string) ([]map[string]any, error) {
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var arr []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	}
+	var objs []map[string]any
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err == nil {
+			objs = append(objs, obj)
+		}
+	}
+	return objs, nil
+}
+
+// parseJSON parses a single object. `wslc ... inspect` prints a JSON array
+// (like `docker inspect`), so an array yields its first element.
+func parseJSON(out string) (map[string]any, error) {
+	trimmed := strings.TrimSpace(out)
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+			return nil, err
+		}
+		if len(arr) == 0 {
+			return nil, fmt.Errorf("empty inspect result")
+		}
+		return arr[0], nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+// str returns v as a string regardless of underlying JSON type.
+func str(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case json.Number:
+		return x.String()
+	case bool:
+		return strconv.FormatBool(x)
+	case nil:
+		return ""
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+}
+
+// lookupContainerName resolves a hex Docker ID to the wslc container name.
+// If the ID isn't in the Store, we optimistically treat it as a literal
+// wslc name (some clients pass names directly).
+func (s *Server) lookupContainerName(id string) string {
+	if name, ok := s.Store.Name(id); ok {
+		return name
+	}
+	return id
+}
+
+// hijack takes over the underlying TCP/Unix connection for raw streaming
+// (attach/exec). After hijack, gin no longer owns the connection.
+func hijack(c *gin.Context) (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := c.Writer.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("hijack not supported")
+	}
+	conn, bufrw, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, bufrw, nil
+}
+
+func normalizeLabels(v any) map[string]string {
+	out := make(map[string]string)
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if s := str(val); s != "" || val != nil {
+				out[k] = s
+			}
+		}
+	case map[string]string:
+		for k, val := range x {
+			out[k] = val
+		}
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" {
+			return out
+		}
+		// A JSON object serialized as a string, e.g. "{\"a\":\"b\"}"
+		if strings.HasPrefix(raw, "{") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(raw), &m); err == nil {
+				return normalizeLabels(m)
+			}
+		}
+		// A comma- or newline-separated list, e.g. "a=1,b=2"
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == '\n'
+		}) {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if k, val, ok := strings.Cut(part, "="); ok {
+				out[strings.TrimSpace(k)] = strings.TrimSpace(val)
+			}
+		}
+	}
+	return out
+}
+
+func normalizeMounts(v any) []map[string]any {
+	out := make([]map[string]any, 0)
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+	case []map[string]any:
+		out = append(out, x...)
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" || raw == "null" || raw == "[]" {
+			return out
+		}
+		if strings.HasPrefix(raw, "[") {
+			var arr []map[string]any
+			if err := json.Unmarshal([]byte(raw), &arr); err == nil {
+				return arr
+			}
+		}
+	}
+	return out
+}
+
+func normalizePorts(v any) []map[string]any {
+	out := make([]map[string]any, 0)
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+	case []map[string]any:
+		out = append(out, x...)
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" || raw == "null" || raw == "[]" {
+			return out
+		}
+		if strings.HasPrefix(raw, "[") {
+			var arr []map[string]any
+			if err := json.Unmarshal([]byte(raw), &arr); err == nil {
+				return arr
+			}
+		}
+	}
+	return out
+}
+
+func normalizeNetworks(v any) map[string]any {
+	out := make(map[string]any)
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if m, ok := val.(map[string]any); ok {
+				out[k] = m
+			} else {
+				out[k] = map[string]any{}
+			}
+		}
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" || raw == "null" || raw == "{}" {
+			return out
+		}
+		if strings.HasPrefix(raw, "{") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(raw), &m); err == nil {
+				return normalizeNetworks(m)
+			}
+		}
+	}
+	return out
+}
+func normalizeStatus(v any) map[string]any {
+	out := make(map[string]any)
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			out[k] = val
+		}
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" || raw == "null" || raw == "{}" {
+			return out
+		}
+		if strings.HasPrefix(raw, "{") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(raw), &m); err == nil {
+				return m
+			}
+		}
+	}
+	return out
+}
+func normalizeVolumeObj(o map[string]any) map[string]any {
+	if o == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(o))
+	for k, v := range o {
+		out[k] = v
+	}
+	out["Labels"] = normalizeStringMap(o["Labels"])
+	out["Status"] = normalizeObjectMap(o["Status"])
+	out["Options"] = normalizeStringMap(o["Options"])
+	return out
+}
+
+// normalizeStringMap converts a map[string]any, map[string]string, JSON-encoded
+// object string, or comma/newline-separated "k=v" string into map[string]string.
+func normalizeStringMap(v any) map[string]string {
+	out := make(map[string]string)
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if s := str(val); s != "" || val != nil {
+				out[k] = s
+			}
+		}
+	case map[string]string:
+		for k, val := range x {
+			out[k] = val
+		}
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" || raw == "null" || raw == "{}" {
+			return out
+		}
+		if strings.HasPrefix(raw, "{") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(raw), &m); err == nil {
+				return normalizeStringMap(m)
+			}
+		}
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == '\n'
+		}) {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if k, val, ok := strings.Cut(part, "="); ok {
+				out[strings.TrimSpace(k)] = strings.TrimSpace(val)
+			}
+		}
+	}
+	return out
+}
+
+// normalizeObjectMap ensures an arbitrary map field (such as Status, Options,
+// IPAM, Networks, or Containers) is always a valid JSON object, never a string or nil.
+func normalizeObjectMap(v any) map[string]any {
+	out := make(map[string]any)
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			out[k] = val
+		}
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" || raw == "null" || raw == "{}" {
+			return out
+		}
+		if strings.HasPrefix(raw, "{") {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(raw), &m); err == nil {
+				return m
+			}
+		}
+	}
+	return out
+}
+
+// normalizeObjectSlice ensures an array of objects (such as Mounts or Ports)
+// is always a valid JSON array, never a string or nil.
+func normalizeObjectSlice(v any) []map[string]any {
+	out := make([]map[string]any, 0)
+	switch x := v.(type) {
+	case []any:
+		for _, item := range x {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+	case []map[string]any:
+		out = append(out, x...)
+	case string:
+		raw := strings.TrimSpace(x)
+		if raw == "" || raw == "null" || raw == "[]" {
+			return out
+		}
+		if strings.HasPrefix(raw, "[") {
+			var arr []map[string]any
+			if err := json.Unmarshal([]byte(raw), &arr); err == nil {
+				return arr
+			}
+		}
+	}
+	return out
+}
+
+func normalizeContainerSummary(o map[string]any) gin.H {
+	name := str(o["Name"])
+	if name == "" {
+		name = str(o["Names"])
+	}
+	if name == "" {
+		name = str(o["ID"])
+	}
+	id := common.Sha256Hex(name)
+	names := []string{"/" + name}
+	if list, ok := o["Names"].([]any); ok && len(list) > 0 {
+		names = names[:0]
+		for _, n := range list {
+			names = append(names, str(n))
+		}
+	}
+	networks := normalizeObjectMap(o["Networks"])
+	for k, v := range networks {
+		if _, ok := v.(map[string]any); !ok {
+			networks[k] = map[string]any{}
+		}
+	}
+	return gin.H{
+		"Id":       id,
+		"Names":    names,
+		"Image":    str(o["Image"]),
+		"ImageID":  str(o["ImageID"]),
+		"Command":  str(o["Command"]),
+		"Created":  int64(0),
+		"Status":   str(o["Status"]),
+		"State":    str(o["State"]),
+		"Ports":    normalizeObjectSlice(o["Ports"]),
+		"Labels":   normalizeStringMap(o["Labels"]),
+		"Networks": networks,
+		"Mounts":   normalizeObjectSlice(o["Mounts"]),
+	}
+}
+
+func normalizeNetworkObj(o map[string]any) map[string]any {
+	if o == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(o))
+	for k, v := range o {
+		out[k] = v
+	}
+	out["Labels"] = normalizeStringMap(o["Labels"])
+	out["Options"] = normalizeStringMap(o["Options"])
+	out["IPAM"] = normalizeObjectMap(o["IPAM"])
+	out["Containers"] = normalizeObjectMap(o["Containers"])
+	return out
+}

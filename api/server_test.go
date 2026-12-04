@@ -1,0 +1,426 @@
+package api
+
+import (
+	"archive/tar"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jraylan/wsl3-socket/common"
+	"github.com/jraylan/wsl3-socket/internal/fakewslc"
+)
+
+func TestMain(m *testing.M) {
+	fakewslc.Main()
+	gin.SetMode(gin.TestMode)
+	os.Exit(m.Run())
+}
+
+func newTestServer(t *testing.T, f fakewslc.Fake) (*Server, *fakewslc.Recorder) {
+	t.Helper()
+	bin, rec := fakewslc.Install(t, f)
+	return CreateServer(bin), rec
+}
+
+func do(s *Server, method, path, body string) *httptest.ResponseRecorder {
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, r)
+	w := httptest.NewRecorder()
+	s.engine.ServeHTTP(w, req)
+	return w
+}
+
+func decode[T any](t *testing.T, w *httptest.ResponseRecorder) T {
+	t.Helper()
+	var v T
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatalf("decode %q: %v", w.Body.String(), err)
+	}
+	return v
+}
+
+func TestPing(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+
+	w := do(s, http.MethodGet, "/_ping", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /_ping = %d", w.Code)
+	}
+	for k, v := range apiHeader {
+		if got := w.Header().Get(k); got != v {
+			t.Errorf("header %s = %q, want %q", k, got, v)
+		}
+	}
+
+	if w := do(s, http.MethodHead, "/_ping", ""); w.Code != http.StatusOK {
+		t.Errorf("HEAD /_ping = %d", w.Code)
+	}
+	if calls := rec.Calls(); len(calls) != 0 {
+		t.Errorf("ping should not call wslc, got %q", calls)
+	}
+}
+
+func TestVersionedRoutes(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "[]"})
+	for minor := MIN_API_MINOR_VERSION; minor <= CURRENT_API_MINOR_VERSION; minor++ {
+		path := "/v1." + itoa(minor) + "/version"
+		if w := do(s, http.MethodGet, path, ""); w.Code != http.StatusOK {
+			t.Errorf("GET %s = %d", path, w.Code)
+		}
+	}
+	for _, path := range []string{
+		"/v1." + itoa(MIN_API_MINOR_VERSION-1) + "/version",
+		"/v1." + itoa(CURRENT_API_MINOR_VERSION+1) + "/version",
+		"/v2.0/version",
+	} {
+		if w := do(s, http.MethodGet, path, ""); w.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, w.Code)
+		}
+	}
+}
+
+func itoa(i int) string {
+	b, _ := json.Marshal(i)
+	return string(b)
+}
+
+func TestVersion(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "[]"})
+	w := do(s, http.MethodGet, "/v1.57/version", "")
+	body := decode[map[string]any](t, w)
+	if body["ApiVersion"] != API_VERSION {
+		t.Errorf("ApiVersion = %v", body["ApiVersion"])
+	}
+	if body["Os"] != "linux" {
+		t.Errorf("Os = %v", body["Os"])
+	}
+}
+
+func TestInfoCountsContainersAndImages(t *testing.T) {
+	// The fake answers both "container ls" and "image ls" with two lines.
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "{\"Name\":\"a\"}\n{\"Name\":\"b\"}\n"})
+	body := decode[map[string]any](t, do(s, http.MethodGet, "/v1.57/info", ""))
+	if body["Containers"] != float64(2) || body["Images"] != float64(2) {
+		t.Errorf("Containers=%v Images=%v, want 2 and 2", body["Containers"], body["Images"])
+	}
+	calls := rec.Calls()
+	if len(calls) != 2 || calls[0][0] != "container" || calls[1][0] != "image" {
+		t.Errorf("wslc calls = %q", calls)
+	}
+}
+
+func TestContainersList(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Stdout: `[{"Name":"web","Image":"nginx","State":"running"},{"Name":"db","Image":"postgres"}]`,
+	})
+
+	w := do(s, http.MethodGet, "/v1.57/containers/json?all=1", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	list := decode[[]map[string]any](t, w)
+	if len(list) != 2 || list[0]["Id"] != common.Sha256Hex("web") || list[1]["Image"] != "postgres" {
+		t.Fatalf("list = %v", list)
+	}
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "ls", "--format", "json", "--all"}) {
+		t.Errorf("wslc args = %q", got)
+	}
+	// Listing registers the names, so the IDs resolve afterwards.
+	if name, ok := s.Store.Name(common.Sha256Hex("db")); !ok || name != "db" {
+		t.Errorf("db not registered in store")
+	}
+}
+
+func TestContainersListWithoutAll(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	w := do(s, http.MethodGet, "/v1.57/containers/json", "")
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("got %d %q, want 200 []", w.Code, w.Body)
+	}
+	if slices.Contains(rec.Last(), "--all") {
+		t.Errorf("--all passed without ?all=1: %q", rec.Last())
+	}
+}
+
+func TestContainersListWslcFailure(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stderr: "service down", ExitCode: 1})
+	w := do(s, http.MethodGet, "/v1.57/containers/json", "")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	if msg := decode[map[string]string](t, w)["message"]; !strings.Contains(msg, "service down") {
+		t.Errorf("message = %q", msg)
+	}
+}
+
+func TestContainerStartResolvesID(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	id := s.Store.Register("web")
+
+	if w := do(s, http.MethodPost, "/v1.57/containers/"+id+"/start", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "start", "web"}) {
+		t.Errorf("wslc args = %q", got)
+	}
+}
+
+func TestContainerStopPassesTimeout(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	do(s, http.MethodPost, "/v1.57/containers/web/stop?t=7", "")
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "stop", "--time", "7", "web"}) {
+		t.Errorf("wslc args = %q", got)
+	}
+}
+
+func TestContainersCreate(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "created\nweb\n"})
+	body := `{"Image":"nginx","Cmd":["nginx","-g","daemon off;"],"HostConfig":{"AutoRemove":true}}`
+
+	w := do(s, http.MethodPost, "/v1.57/containers/create?name=web", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	resp := decode[map[string]any](t, w)
+	if resp["Id"] != common.Sha256Hex("web") {
+		t.Errorf("Id = %v", resp["Id"])
+	}
+	want := []string{"container", "create", "--name", "web", "--rm", "nginx", "nginx", "-g", "daemon off;"}
+	if got := rec.Last(); !slices.Equal(got, want) {
+		t.Errorf("wslc args\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestContainersCreateUsesNameFromJSONOutput(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: `{"Id":"x","Name":"real-name"}`})
+	w := do(s, http.MethodPost, "/v1.57/containers/create?name=asked", `{"Image":"alpine"}`)
+	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("real-name") {
+		t.Errorf("Id = %v, want hash of the name wslc reported", got)
+	}
+}
+
+func TestContainersCreateValidation(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	if w := do(s, http.MethodPost, "/v1.57/containers/create", `{`); w.Code != http.StatusBadRequest {
+		t.Errorf("bad JSON: status = %d, want 400", w.Code)
+	}
+	if w := do(s, http.MethodPost, "/v1.57/containers/create", `{"Cmd":["sh"]}`); w.Code != http.StatusBadRequest {
+		t.Errorf("missing image: status = %d, want 400", w.Code)
+	}
+	if calls := rec.Calls(); len(calls) != 0 {
+		t.Errorf("wslc called on invalid input: %q", calls)
+	}
+}
+
+func TestVolumesList(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: `{"Name":"data","Labels":"a=1"}` + "\n"})
+	body := decode[map[string]any](t, do(s, http.MethodGet, "/v1.57/volumes", ""))
+	vols := body["Volumes"].([]any)
+	if len(vols) != 1 {
+		t.Fatalf("Volumes = %v", vols)
+	}
+	v := vols[0].(map[string]any)
+	if v["Name"] != "data" || v["Labels"].(map[string]any)["a"] != "1" {
+		t.Errorf("volume = %v", v)
+	}
+	if _, ok := body["Warnings"].([]any); !ok {
+		t.Errorf("Warnings = %#v, want an array", body["Warnings"])
+	}
+}
+
+func TestTranslateEvent(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{})
+
+	evt := s.translateEvent(map[string]any{"Name": "web", "Action": "start", "Image": "nginx", "time": "100"})
+	wantID := common.Sha256Hex("web")
+	if evt["id"] != wantID || evt["Action"] != "start" || evt["Type"] != "container" || evt["time"] != "100" {
+		t.Errorf("event = %v", evt)
+	}
+	if name, ok := s.Store.Name(wantID); !ok || name != "web" {
+		t.Error("event name not registered in store")
+	}
+
+	hex := common.Sha256Hex("already-an-id")
+	evt = s.translateEvent(map[string]any{"Actor": map[string]any{"ID": hex}, "Type": "image"})
+	if evt["id"] != hex {
+		t.Errorf("hex id rewritten to %v", evt["id"])
+	}
+	if evt["Action"] != "create" || evt["Type"] != "image" {
+		t.Errorf("defaults wrong: %v", evt)
+	}
+}
+
+// act uploads its step files (SUMMARY.md, pathcmd.txt, ...) with PUT archive.
+// The tar must reach wslc on stdin, otherwise wslc copies the .tar file itself
+// and the following GET fails with "Could not find the file".
+func TestContainerArchivePutStreamsTarOnStdin(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	id := s.Store.Register("act-job")
+	tarBody := "pretend this is a tar archive"
+
+	w := do(s, http.MethodPut, "/v1.57/containers/"+id+"/archive?path=/var/run/act", tarBody)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "cp", "-", "act-job:/var/run/act"}) {
+		t.Errorf("wslc args = %q", got)
+	}
+	if got := string(rec.LastStdin()); got != tarBody {
+		t.Errorf("stdin = %q, want the request body", got)
+	}
+}
+
+func TestContainerArchivePutRequiresPath(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	if w := do(s, http.MethodPut, "/v1.57/containers/web/archive", "x"); w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", w.Code)
+	}
+	if len(rec.Calls()) != 0 {
+		t.Error("wslc called without a path")
+	}
+}
+
+func TestContainerArchiveGet(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "TARDATA"})
+	w := do(s, http.MethodGet, "/v1.57/containers/web/archive?path=/var/run/act/workflow/SUMMARY.md", "")
+	if w.Code != http.StatusOK || w.Body.String() != "TARDATA" {
+		t.Fatalf("got %d %q", w.Code, w.Body)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "application/x-tar" {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	want := []string{"container", "cp", "web:/var/run/act/workflow/SUMMARY.md", "-"}
+	if got := rec.Calls()[0]; !slices.Equal(got, want) {
+		t.Errorf("wslc args = %q", got)
+	}
+}
+
+func TestContainerArchiveGetNotFound(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{
+		Stderr:   "Could not find the file /x in container web\nERROR_PATH_NOT_FOUND",
+		ExitCode: 1,
+	})
+	w := do(s, http.MethodGet, "/v1.57/containers/web/archive?path=/x", "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 so clients treat it as a missing file", w.Code)
+	}
+}
+
+func TestUnixModeToFileMode(t *testing.T) {
+	cases := map[uint32]fs.FileMode{
+		0x81a4: 0o644,                              // regular file
+		0x41ed: fs.ModeDir | 0o755,                 // directory
+		0xa1ff: fs.ModeSymlink | 0o777,             // symlink
+		0x89ed: fs.ModeSetuid | 0o755,              // setuid binary (0104755)
+		0x43ff: fs.ModeDir | fs.ModeSticky | 0o777, // /tmp (041777)
+	}
+	for raw, want := range cases {
+		if got := unixModeToFileMode(raw); got != want {
+			t.Errorf("unixModeToFileMode(%#x) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+func TestParseStatOutput(t *testing.T) {
+	st, err := parseStatOutput("4096 41ed 1796348926\n", "/var/run/act")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Name != "act" || st.Size != 4096 || !st.Mode.IsDir() || st.Mtime.Unix() != 1796348926 {
+		t.Errorf("stat = %+v", st)
+	}
+	for _, bad := range []string{"", "1 2", "x 81a4 1", "1 zz 1", "1 81a4 y"} {
+		if _, err := parseStatOutput(bad, "/x"); err == nil {
+			t.Errorf("parseStatOutput(%q) accepted bad input", bad)
+		}
+	}
+}
+
+func decodePathStat(t *testing.T, w *httptest.ResponseRecorder) pathStat {
+	t.Helper()
+	raw := w.Header().Get(pathStatHeader)
+	if raw == "" {
+		t.Fatalf("%s header missing", pathStatHeader)
+	}
+	b, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		t.Fatalf("header not base64: %v", err)
+	}
+	var st pathStat
+	if err := json.Unmarshal(b, &st); err != nil {
+		t.Fatalf("header not JSON: %v", err)
+	}
+	return st
+}
+
+// Docker clients decode the stat header on GET too ("unable to decode
+// container path stat header: EOF" when it's missing).
+func TestContainerArchiveGetSetsPathStat(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	mtime := time.Date(2026, 12, 3, 22, 0, 0, 0, time.UTC)
+	_ = tw.WriteHeader(&tar.Header{Name: "SUMMARY.md", Mode: 0o644, Size: 5, ModTime: mtime, Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte("hello"))
+	_ = tw.Close()
+
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: buf.String()})
+	w := do(s, http.MethodGet, "/v1.57/containers/web/archive?path=/var/run/act/workflow/SUMMARY.md", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	st := decodePathStat(t, w)
+	if st.Name != "SUMMARY.md" || st.Size != 5 || st.Mode != 0o644 || !st.Mtime.Equal(mtime) {
+		t.Errorf("stat = %+v", st)
+	}
+}
+
+func TestContainerArchiveHead(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "4096 41ed 1796348926\n"})
+	w := do(s, http.MethodHead, "/v1.57/containers/web/archive?path=/var/run/act", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if st := decodePathStat(t, w); st.Name != "act" || !st.Mode.IsDir() {
+		t.Errorf("stat = %+v", st)
+	}
+	want := []string{"container", "exec", "web", "stat", "-c", statFormat, "/var/run/act"}
+	if got := rec.Last(); !slices.Equal(got, want) {
+		t.Errorf("wslc args = %q", got)
+	}
+}
+
+func TestContainerArchiveHeadMissing(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{ExitCode: 1})
+	if w := do(s, http.MethodHead, "/v1.57/containers/web/archive?path=/nope", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", w.Code)
+	}
+}
+
+// wslc inspect prints an array, like `docker inspect`; the API returns one object.
+func TestContainerInspectUnwrapsArray(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: `[{"Id":"wslc-own-id","Name":"/web","State":{"Running":true}}]`})
+	w := do(s, http.MethodGet, "/v1.55/containers/web/json", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	got := decode[map[string]any](t, w)
+	if got["Id"] != common.Sha256Hex("web") {
+		t.Errorf("Id = %v, want the synthetic id", got["Id"])
+	}
+	if got["State"].(map[string]any)["Running"] != true {
+		t.Errorf("State = %v", got["State"])
+	}
+}

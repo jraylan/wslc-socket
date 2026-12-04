@@ -1,0 +1,208 @@
+package api
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jraylan/wsl3-socket/internal/fakewslc"
+	"github.com/jraylan/wsl3-socket/storage"
+)
+
+func TestExecOpts(t *testing.T) {
+	got := execOpts(storage.ExecConfig{
+		Tty: true, AttachStdin: true, User: "1000", WorkingDir: "/w",
+		Env: []string{"A=1", "B=2"}, Privileged: true,
+	})
+	want := []string{"--tty", "--interactive", "--user", "1000", "--workdir", "/w", "--env", "A=1", "--env", "B=2"}
+	if !slices.Equal(got, want) {
+		t.Errorf("execOpts\n got: %q\nwant: %q", got, want)
+	}
+	if len(execOpts(storage.ExecConfig{AttachStdout: true})) != 0 {
+		t.Error("attaching stdout alone must not add flags")
+	}
+}
+
+func TestContainerExecCreateDoesNotCallWslc(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	id := s.Store.Register("job")
+
+	w := do(s, http.MethodPost, "/v1.54/containers/"+id+"/exec", `{"Cmd":["id","-u"],"AttachStdout":true}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	execID := decode[map[string]string](t, w)["Id"]
+	cfg, _, ok := s.Store.Exec(execID)
+	if !ok || cfg.Container != "job" || !slices.Equal(cfg.Cmd, []string{"id", "-u"}) {
+		t.Fatalf("stored exec = %+v, %v", cfg, ok)
+	}
+	if calls := rec.Calls(); len(calls) != 0 {
+		t.Errorf("create should not run anything, wslc got %q", calls)
+	}
+
+	if w := do(s, http.MethodPost, "/v1.54/containers/"+id+"/exec", `{"Cmd":[]}`); w.Code != http.StatusBadRequest {
+		t.Errorf("empty Cmd: status = %d, want 400", w.Code)
+	}
+}
+
+// readFrames splits a multiplexed stream into stdout and stderr.
+func readFrames(t *testing.T, b []byte) (stdout, stderr string) {
+	t.Helper()
+	var o, e strings.Builder
+	for len(b) > 0 {
+		if len(b) < 8 {
+			t.Fatalf("truncated frame header: %q", b)
+		}
+		n := int(binary.BigEndian.Uint32(b[4:8]))
+		payload := string(b[8 : 8+n])
+		switch b[0] {
+		case 1:
+			o.WriteString(payload)
+		case 2:
+			e.WriteString(payload)
+		default:
+			t.Fatalf("bad stream type %d", b[0])
+		}
+		b = b[8+n:]
+	}
+	return o.String(), e.String()
+}
+
+func TestRunExecFramesOutputAndRecordsExit(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "1000\n", Stderr: "warn\n", ExitCode: 7})
+	execID := s.Store.RegisterExec(storage.ExecConfig{
+		Container: "job", Cmd: []string{"id", "-u"}, User: "runner",
+		AttachStdout: true, AttachStderr: true,
+	})
+
+	var out bytes.Buffer
+	if code := s.runExec(execID, mustExec(t, s, execID), nil, &out); code != 7 {
+		t.Errorf("exit = %d, want 7", code)
+	}
+	o, e := readFrames(t, out.Bytes())
+	if o != "1000\n" || e != "warn\n" {
+		t.Errorf("stdout=%q stderr=%q", o, e)
+	}
+	want := []string{"container", "exec", "--user", "runner", "job", "id", "-u"}
+	if got := rec.Last(); !slices.Equal(got, want) {
+		t.Errorf("wslc args = %q", got)
+	}
+	if _, st, _ := s.Store.Exec(execID); st.Running || st.ExitCode != 7 {
+		t.Errorf("state = %+v", st)
+	}
+}
+
+func TestRunExecTtyIsRaw(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "hello"})
+	execID := s.Store.RegisterExec(storage.ExecConfig{Container: "job", Cmd: []string{"sh"}, Tty: true, AttachStdout: true})
+	var out bytes.Buffer
+	s.runExec(execID, mustExec(t, s, execID), nil, &out)
+	if out.String() != "hello" {
+		t.Errorf("tty output = %q, want it unframed", out.String())
+	}
+}
+
+func TestRunExecStdin(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	execID := s.Store.RegisterExec(storage.ExecConfig{Container: "job", Cmd: []string{"cat"}, AttachStdin: true})
+	s.runExec(execID, mustExec(t, s, execID), strings.NewReader("input"), io.Discard)
+	if got := string(rec.LastStdin()); got != "input" {
+		t.Errorf("stdin = %q", got)
+	}
+}
+
+// A client that keeps its write side open must not hang the exec after the
+// process exits.
+func TestRunExecDoesNotWaitForOpenStdin(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{SkipStdin: true})
+	execID := s.Store.RegisterExec(storage.ExecConfig{Container: "job", Cmd: []string{"true"}, AttachStdin: true})
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	done := make(chan int, 1)
+	go func() { done <- s.runExec(execID, mustExec(t, s, execID), pr, io.Discard) }()
+	select {
+	case <-done:
+	case <-timeAfter(10):
+		t.Fatal("runExec still waiting on stdin after the process exited")
+	}
+}
+
+func mustExec(t *testing.T, s *Server, id string) storage.ExecConfig {
+	t.Helper()
+	cfg, _, ok := s.Store.Exec(id)
+	if !ok {
+		t.Fatalf("exec %s not found", id)
+	}
+	return cfg
+}
+
+func TestExecStartHijacksWith101(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "0\n"})
+	execID := s.Store.RegisterExec(storage.ExecConfig{Container: "job", Cmd: []string{"id", "-u"}, AttachStdout: true})
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "POST /v1.54/exec/"+execID+"/start HTTP/1.1\r\nHost: x\r\n"+
+		"Content-Type: application/json\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 2\r\n\r\n{}")
+
+	all, _ := io.ReadAll(conn)
+	head, body, ok := bytes.Cut(all, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("no header terminator in %q", all)
+	}
+	if !bytes.HasPrefix(head, []byte("HTTP/1.1 101")) || !bytes.Contains(head, []byte(multiplexedStream)) {
+		t.Errorf("response head = %q", head)
+	}
+	if o, _ := readFrames(t, body); o != "0\n" {
+		t.Errorf("stdout = %q", o)
+	}
+
+	w := do(s, http.MethodGet, "/v1.54/exec/"+execID+"/json", "")
+	got := decode[map[string]any](t, w)
+	if got["ExitCode"] != float64(0) || got["Running"] != false {
+		t.Errorf("inspect = %v", got)
+	}
+}
+
+func TestExecInspectAndResizeUnknown(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{})
+	if w := do(s, http.MethodGet, "/v1.54/exec/nope/json", ""); w.Code != http.StatusNotFound {
+		t.Errorf("inspect unknown = %d", w.Code)
+	}
+	if w := do(s, http.MethodPost, "/v1.54/exec/nope/resize?h=1&w=1", ""); w.Code != http.StatusNotFound {
+		t.Errorf("resize unknown = %d", w.Code)
+	}
+	execID := s.Store.RegisterExec(storage.ExecConfig{Container: "job", Cmd: []string{"sh"}})
+	if w := do(s, http.MethodPost, "/v1.54/exec/"+execID+"/resize?h=40&w=120", ""); w.Code != http.StatusOK {
+		t.Errorf("resize = %d, want 200 no-op", w.Code)
+	}
+	got := decode[map[string]any](t, do(s, http.MethodGet, "/v1.54/exec/"+execID+"/json", ""))
+	if pc := got["ProcessConfig"].(map[string]any); pc["entrypoint"] != "sh" {
+		t.Errorf("ProcessConfig = %v", pc)
+	}
+}
+
+func TestContainerArchivePutLargeBody(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	body := strings.Repeat("x", 4<<20)
+	if w := do(s, http.MethodPut, "/v1.54/containers/job/archive?path=/", body); w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if got := rec.LastStdin(); len(got) != len(body) {
+		t.Errorf("wslc got %d bytes on stdin, want %d", len(got), len(body))
+	}
+}
+
+func timeAfter(seconds int) <-chan time.Time { return time.After(time.Duration(seconds) * time.Second) }

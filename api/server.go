@@ -1,0 +1,125 @@
+package api
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"runtime/debug"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jraylan/wsl3-socket/storage"
+	"github.com/jraylan/wsl3-socket/wslc"
+)
+
+type Server struct {
+	engine *gin.Engine
+	Store  *storage.Store
+	WSL    *wslc.WSLContainer
+}
+
+func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
+	engine := gin.New(opts...)
+	engine.Use(requestLogger(), gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, err any) {
+		slog.Error("panic in handler", "path", c.Request.URL.Path, "panic", err, "stack", string(debug.Stack()))
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"message": ERROR_500})
+	}))
+	s = &Server{
+		engine,
+		storage.NewStore(),
+		wslc.NewWSLContainer(wslBin),
+	}
+
+	s.engine.Use(func(c *gin.Context) {
+		writeDefaultHeader(c.Header)
+		c.Next()
+	})
+
+	s.engine.GET("/_ping", s.ping)
+	s.engine.HEAD("/_ping", s.ping)
+
+	if MIN_API_MINOR_VERSION > CURRENT_API_MINOR_VERSION {
+		panic("MIN_API_MINOR_VERSION must be less than or equal to CURRENT_API_MINOR_VERSION")
+	}
+
+	for v := MIN_API_MINOR_VERSION; v <= CURRENT_API_MINOR_VERSION; v++ {
+		s.createApiRouter(API_MAJOR_VERSION, v)
+	}
+
+	return
+}
+
+func (s *Server) createApiRouter(major int, minor int) {
+	r := s.engine.Group(fmt.Sprintf("/v%d.%d", major, minor))
+	r.GET("/version", s.version)
+	r.GET("/info", s.info)
+	r.GET("/events", s.events)
+	r.GET("/system/df", s.systemDf)
+	r.POST("/system/prune", s.systemPrune)
+
+	r.GET("/images/json", s.imagesList)
+	r.POST("/images/create", s.imagesCreate)
+	r.GET("/images/:name/json", s.imageInspect)
+	r.GET("/images/:name/history", s.imageHistory)
+	r.POST("/images/:name/tag", s.imageTag)
+	r.POST("/images/:name/push", s.imagePush)
+	r.DELETE("/images/:name", s.imageDelete)
+	r.GET("/images/search", s.imageSearch)
+	r.POST("/images/load", s.imageLoad)
+	r.GET("/images/:name/get", s.imageGet)
+	r.GET("/images/get", s.imagesGetAll)
+	r.POST("/images/prune", s.imagePrune)
+
+	r.GET("/containers/json", s.containersList)
+	r.POST("/containers/create", s.containersCreate)
+	r.GET("/containers/:id/json", s.containerInspect)
+	r.POST("/containers/:id/start", s.containerStart)
+	r.POST("/containers/:id/stop", s.containerStop)
+	r.POST("/containers/:id/restart", s.containerRestart)
+	r.POST("/containers/:id/kill", s.containerKill)
+	r.POST("/containers/:id/pause", s.containerPause)
+	r.POST("/containers/:id/unpause", s.containerUnpause)
+	r.POST("/containers/:id/wait", s.containerWait)
+	r.POST("/containers/:id/rename", s.containerRename)
+	r.GET("/containers/:id/logs", s.containerLogs)
+	r.GET("/containers/:id/stats", s.containerStats)
+	r.GET("/containers/:id/changes", s.containerChanges)
+	r.GET("/containers/:id/export", s.containerExport)
+	r.GET("/containers/:id/top", s.containerTop)
+	r.POST("/containers/:id/exec", s.containerExec)
+	r.POST("/containers/:id/attach", s.containerAttach)
+	r.POST("/containers/:id/resize", s.containerResize)
+	r.HEAD("/containers/:id/archive", s.containerArchiveHead)
+	r.GET("/containers/:id/archive", s.containerArchiveGet)
+	r.PUT("/containers/:id/archive", s.containerArchivePut)
+	r.DELETE("/containers/:id", s.containerDelete)
+	r.POST("/containers/prune", s.containersPrune)
+
+	r.POST("/exec/:id/start", s.execStart)
+	r.POST("/exec/:id/resize", s.execResize)
+	r.GET("/exec/:id/json", s.execInspect)
+
+	r.GET("/volumes", s.volumesList)
+	r.POST("/volumes/create", s.volumeCreate)
+	r.GET("/volumes/:name", s.volumeInspect)
+	r.DELETE("/volumes/:name", s.volumeDelete)
+	r.POST("/volumes/prune", s.volumesPrune)
+
+	r.GET("/networks", s.networksList)
+	r.GET("/networks/:id", s.networkInspect)
+	r.POST("/networks/create", s.networkCreate)
+	r.DELETE("/networks/:id", s.networkDelete)
+	r.POST("/networks/:id/connect", s.networkConnect)
+	r.POST("/networks/:id/disconnect", s.networkDisconnect)
+	r.POST("/networks/prune", s.networksPrune)
+
+	r.GET("/distribution/:name/json", s.distributionInspect)
+	r.POST("/build", s.build)
+	r.POST("/build/prune", s.buildPrune)
+	r.POST("/commit", s.commit)
+}
+
+func (s *Server) Listen(listener net.Listener) error {
+	return s.engine.RunListener(listener)
+}

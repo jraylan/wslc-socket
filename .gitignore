@@ -1,0 +1,23 @@
+# Build output
+*.exe
+*.exe~
+dist/
+
+# Go
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+
+# Local tooling
+.remember/
+.claude/settings.local.json
+.env
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

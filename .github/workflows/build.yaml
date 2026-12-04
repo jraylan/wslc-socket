@@ -1,0 +1,76 @@
+# Build workflow
+name: Build and Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0)"
+        required: false
+        type: string
+  workflow_call:  # Called by release-please.yaml after it creates the release
+    inputs:
+      tag:
+        description: "Release tag"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GOOS: windows
+  GOARCH: amd64
+  CGO_ENABLED: "0"
+  BINARY_NAME: wsl3-socket.exe
+
+jobs:
+  build-and-attest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # Attach binaries to the release
+      id-token: write      # Request the OIDC token for the provenance attestation
+      attestations: write  # Publish the build attestation
+    env:
+      # Release tag, manual input tag, or the ref name as a last resort.
+      VERSION: ${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build binary
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "dist/${BINARY_NAME}" .
+          (cd dist && sha256sum "${BINARY_NAME}" > "${BINARY_NAME}.sha256")
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ env.BINARY_NAME }}
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload binary to GitHub Release
+        if: github.event_name == 'release' || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${VERSION}" "dist/${BINARY_NAME}" "dist/${BINARY_NAME}.sha256" \
+            --repo "${GITHUB_REPOSITORY}" --clobber
