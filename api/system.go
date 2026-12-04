@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -25,29 +26,42 @@ func (s *Server) version(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	out, err := s.WSL.ContainerList("--format", "json")
-	_ = out // presence check only
-	containers := 0
-	if err == nil {
-		if objs, _ := parseJSONLines(out); objs != nil {
-			containers = len(objs)
-		}
-	}
+	// The Engine is wslc. It doesn't report a commit, so GitCommit stays
+	// empty there; the shim's own commit goes in the wsl3-socket component.
+	engine := s.engineVersion()
 	c.JSON(http.StatusOK, gin.H{
-		"Version":       "wslc-shim/0.1",
+		"Version":       engine,
 		"ApiVersion":    API_VERSION,
-		"MinAPIVersion": API_VERSION,
-		"GitCommit":     "wslc-shim",
+		"MinAPIVersion": fmt.Sprintf("%d.%d", API_MAJOR_VERSION, MIN_API_MINOR_VERSION),
 		"GoVersion":     runtime.Version(),
+		"BuildTime":     Build.Time,
 		"Os":            "linux",
-		"Arch":          runtime.GOARCH,
-		"Components": []gin.H{{
-			"Name":    "Engine",
-			"Version": "wslc-shim/0.1",
-			"Details": gin.H{"ApiVersion": "1.47"},
-		}},
+		"Arch":          hostArch(),
+		"KernelVersion": "wslc",
+		"Components": []gin.H{
+			{
+				"Name":    "Engine",
+				"Version": engine,
+				"Details": gin.H{
+					"ApiVersion":    API_VERSION,
+					"MinAPIVersion": fmt.Sprintf("%d.%d", API_MAJOR_VERSION, MIN_API_MINOR_VERSION),
+					"GoVersion":     runtime.Version(),
+					"BuildTime":     Build.Time,
+					"Os":            "linux",
+					"Arch":          hostArch(),
+				},
+			},
+			{
+				"Name":    "wsl3-socket",
+				"Version": Build.Version,
+				"Details": gin.H{
+					"GitCommit": Build.Commit,
+					"GoVersion": runtime.Version(),
+					"BuildTime": Build.Time,
+				},
+			},
+		},
 	})
-	_ = containers
 }
 
 func (s *Server) info(c *gin.Context) {
@@ -78,12 +92,12 @@ func (s *Server) info(c *gin.Context) {
 		"KernelVersion":     "wslc",
 		"OperatingSystem":   "WSL Containers",
 		"OSType":            "linux",
-		"Architecture":      runtime.GOARCH,
+		"Architecture":      unameArch(hostArch()),
 		"NCPU":              runtime.NumCPU(),
 		"MemTotal":          0,
 		"Name":              "wslc-shim",
-		"ServerVersion":     "wslc-shim/0.1",
-		"ApiVersion":        "1.47",
+		"ServerVersion":     s.engineVersion(),
+		"ApiVersion":        API_VERSION,
 		"Swarm":             gin.H{"NodeID": "", "LocalNodeState": "inactive"},
 		"DockerRootDir":     "/var/lib/wslc",
 		"Debug":             false,

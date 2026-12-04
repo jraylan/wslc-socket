@@ -7,16 +7,46 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wsl3-socket/storage"
 	"github.com/jraylan/wsl3-socket/wslc"
 )
 
+// BuildInfo describes this binary; main fills it in at startup.
+type BuildInfo struct {
+	Version string // release version, e.g. "v1.1.0"
+	Commit  string // git commit the binary was built from
+	Time    string // build time, RFC 3339
+}
+
+// Build is reported by /version (Git commit, Built) and as the
+// "wsl3-socket" component.
+var Build = BuildInfo{Version: "dev"}
+
 type Server struct {
 	engine *gin.Engine
 	Store  *storage.Store
 	WSL    *wslc.WSLContainer
+
+	versionOnce sync.Once
+	engineVer   string
+}
+
+// engineVersion is the version of wslc on this machine (what `wsl --version`
+// calls the WSL version), read once. Docker clients show it as the server
+// version. If wslc can't tell, the shim's own version stands in.
+func (s *Server) engineVersion() string {
+	s.versionOnce.Do(func() {
+		v, err := s.WSL.Version()
+		if err != nil {
+			slog.Warn("could not read the wslc version", "err", err)
+			v = "wsl3-socket/" + Build.Version
+		}
+		s.engineVer = v
+	})
+	return s.engineVer
 }
 
 func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
@@ -26,9 +56,9 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"message": ERROR_500})
 	}))
 	s = &Server{
-		engine,
-		storage.NewStore(),
-		wslc.NewWSLContainer(wslBin),
+		engine: engine,
+		Store:  storage.NewStore(),
+		WSL:    wslc.NewWSLContainer(wslBin),
 	}
 
 	s.engine.Use(func(c *gin.Context) {

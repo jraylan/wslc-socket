@@ -102,6 +102,21 @@ func (w *WSLContainer) buildCmdStdin(r io.Reader, group Group, args ...string) (
 	return stdout.String(), nil
 }
 
+// Version returns the wslc version, e.g. "3.0.5.0", from `wslc --version`
+// ("wslc 3.0.5.0"). It's the same number `wsl --version` reports, without
+// that command's UTF-16 output and translated labels.
+func (w *WSLContainer) Version() (string, error) {
+	out, err := exec.Command(w.BinaryOrDefault(), "--version").Output()
+	if err != nil {
+		return "", fmt.Errorf("wslc --version: %w", err)
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return "", errors.New("wslc --version printed nothing")
+	}
+	return fields[len(fields)-1], nil
+}
+
 // Command returns an unstarted wslc command for callers that need to wire
 // stdin/stdout themselves (attach, exec, events). It logs the call at debug
 // level; the caller is responsible for logging how it ended.

@@ -52,7 +52,10 @@ jobs:
       - name: Build binary
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "dist/${BINARY_NAME}" .
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # The git commit is embedded by Go itself (vcs stamp), since this
+          # builds inside the checkout.
+          go build -trimpath -ldflags="-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME}" -o "dist/${BINARY_NAME}" .
           (cd dist && sha256sum "${BINARY_NAME}" > "${BINARY_NAME}.sha256")
 
       - name: Generate build provenance attestation

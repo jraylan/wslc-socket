@@ -124,3 +124,14 @@ func TestPipeDACLGrantsProcessUser(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildInfoUsesLdflags(t *testing.T) {
+	prevV, prevT := version, buildTime
+	version, buildTime = "v1.1.0", "2026-12-04T03:00:00Z"
+	t.Cleanup(func() { version, buildTime = prevV, prevT })
+
+	b := buildInfo()
+	if b.Version != "v1.1.0" || b.Time != "2026-12-04T03:00:00Z" {
+		t.Errorf("buildInfo() = %+v", b)
+	}
+}

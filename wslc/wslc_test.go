@@ -239,3 +239,20 @@ func TestSessionNotFoundHint(t *testing.T) {
 		t.Errorf("error = %v, want a hint about creating the session", err)
 	}
 }
+
+func TestVersion(t *testing.T) {
+	bin, rec := fakewslc.Install(t, fakewslc.Fake{Stdout: "wslc 3.0.5.0\r\n"})
+	v, err := (&WSLContainer{Binary: bin, Session: "wslc-cli-me"}).Version()
+	if err != nil || v != "3.0.5.0" {
+		t.Fatalf("Version() = %q, %v", v, err)
+	}
+	// --version is a top-level flag; no session or group in front of it.
+	if got := rec.Last(); !reflect.DeepEqual(got, []string{"--version"}) {
+		t.Errorf("args = %q", got)
+	}
+
+	bin, _ = fakewslc.Install(t, fakewslc.Fake{})
+	if _, err := NewWSLContainer(bin).Version(); err == nil {
+		t.Error("empty output should be an error")
+	}
+}

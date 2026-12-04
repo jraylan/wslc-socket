@@ -98,14 +98,65 @@ func itoa(i int) string {
 }
 
 func TestVersion(t *testing.T) {
-	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "[]"})
-	w := do(s, http.MethodGet, "/v1.57/version", "")
-	body := decode[map[string]any](t, w)
-	if body["ApiVersion"] != API_VERSION {
-		t.Errorf("ApiVersion = %v", body["ApiVersion"])
+	prev := Build
+	Build = BuildInfo{Version: "v1.1.0", Commit: "068313c", Time: "2026-12-04T03:00:00Z"}
+	t.Cleanup(func() { Build = prev })
+
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "wslc 3.0.5.0\n"})
+	body := decode[map[string]any](t, do(s, http.MethodGet, "/v1.57/version", ""))
+	for k, want := range map[string]any{
+		"Version":       "3.0.5.0",
+		"ApiVersion":    API_VERSION,
+		"MinAPIVersion": "1.54",
+		"GitCommit":     nil,
+		"BuildTime":     "2026-12-04T03:00:00Z",
+		"Os":            "linux",
+	} {
+		if body[k] != want {
+			t.Errorf("%s = %v, want %v", k, body[k], want)
+		}
 	}
-	if body["Os"] != "linux" {
-		t.Errorf("Os = %v", body["Os"])
+	if !strings.HasPrefix(body["GoVersion"].(string), "go") {
+		t.Errorf("GoVersion = %v", body["GoVersion"])
+	}
+	comps := body["Components"].([]any)
+	if len(comps) != 2 {
+		t.Fatalf("Components = %v", comps)
+	}
+	if shim := comps[1].(map[string]any); shim["Name"] != "wsl3-socket" || shim["Version"] != "v1.1.0" ||
+		shim["Details"].(map[string]any)["GitCommit"] != "068313c" {
+		t.Errorf("shim component = %v", shim)
+	}
+	if _, ok := comps[0].(map[string]any)["Details"].(map[string]any)["GitCommit"]; ok {
+		t.Error("the Engine (wslc) must not claim the shim's commit")
+	}
+
+	// The wslc version is read once, and /version runs nothing else.
+	do(s, http.MethodGet, "/v1.57/version", "")
+	do(s, http.MethodGet, "/v1.57/info", "")
+	n := 0
+	for _, call := range rec.Calls() {
+		if slices.Equal(call, []string{"--version"}) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("wslc --version ran %d times, want 1 (calls: %q)", n, rec.Calls())
+	}
+	if info := decode[map[string]any](t, do(s, http.MethodGet, "/v1.57/info", "")); info["ServerVersion"] != "3.0.5.0" || info["ApiVersion"] != API_VERSION {
+		t.Errorf("info ServerVersion=%v ApiVersion=%v", info["ServerVersion"], info["ApiVersion"])
+	}
+}
+
+func TestVersionFallsBackToShimVersion(t *testing.T) {
+	prev := Build
+	Build = BuildInfo{Version: "v1.1.0"}
+	t.Cleanup(func() { Build = prev })
+
+	s, _ := newTestServer(t, fakewslc.Fake{ExitCode: 1})
+	body := decode[map[string]any](t, do(s, http.MethodGet, "/v1.57/version", ""))
+	if body["Version"] != "wsl3-socket/v1.1.0" {
+		t.Errorf("Version = %v, want the shim version when wslc can't tell", body["Version"])
 	}
 }
 
@@ -116,7 +167,9 @@ func TestInfoCountsContainersAndImages(t *testing.T) {
 	if body["Containers"] != float64(2) || body["Images"] != float64(2) {
 		t.Errorf("Containers=%v Images=%v, want 2 and 2", body["Containers"], body["Images"])
 	}
-	calls := rec.Calls()
+	// Besides the version (read once for ServerVersion), info lists
+	// containers and images.
+	calls := slices.DeleteFunc(rec.Calls(), func(c []string) bool { return slices.Equal(c, []string{"--version"}) })
 	if len(calls) != 2 || calls[0][0] != "container" || calls[1][0] != "image" {
 		t.Errorf("wslc calls = %q", calls)
 	}

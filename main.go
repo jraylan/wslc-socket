@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	"github.com/Microsoft/go-winio"
@@ -20,8 +21,43 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
-// version is set at build time via -ldflags "-X main.version=...".
-var version = "dev"
+// Set at build time via -ldflags "-X main.version=... -X main.buildTime=...".
+var (
+	version   = "dev"
+	buildTime = ""
+)
+
+// buildInfo collects what /version reports. The commit comes from the VCS
+// stamp Go embeds when building inside a git checkout; a build from a tree
+// with uncommitted changes is marked "-dirty". Without -X main.buildTime the
+// commit time stands in for the build time.
+func buildInfo() api.BuildInfo {
+	b := api.BuildInfo{Version: version, Time: buildTime}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return b
+	}
+	var modified bool
+	for _, kv := range info.Settings {
+		switch kv.Key {
+		case "vcs.revision":
+			b.Commit = kv.Value
+			if len(b.Commit) > 7 {
+				b.Commit = b.Commit[:7]
+			}
+		case "vcs.time":
+			if b.Time == "" {
+				b.Time = kv.Value
+			}
+		case "vcs.modified":
+			modified = kv.Value == "true"
+		}
+	}
+	if modified && b.Commit != "" {
+		b.Commit += "-dirty"
+	}
+	return b
+}
 
 const defaultPipeURI = `\\.\pipe\docker_engine`
 const dockerDesktopLinuxEngineURI = `\\.\pipe\dockerDesktopLinuxEngine`
@@ -175,6 +211,7 @@ func setupLogging(debug bool) slog.Level {
 
 // run serves until ctx is cancelled or a listener fails.
 func run(ctx context.Context, o options) error {
+	api.Build = buildInfo()
 	server := api.CreateServer(o.wsl)
 	server.WSL.Session = o.session
 	bin := server.WSL.BinaryOrDefault()
