@@ -16,4 +16,6 @@ const (
 	ERROR_405 = "Method not allowed"
 	ERROR_500 = "Internal server error"
 	ERROR_501 = "Not implemented"
+
+	ERROR_RENAME_UNSUPPORTED = "wslc can't rename containers; remove the container and create it again with the new name"
 )

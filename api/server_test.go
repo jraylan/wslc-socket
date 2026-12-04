@@ -559,3 +559,38 @@ func TestNetworkCreateReadsIDFromInspect(t *testing.T) {
 		t.Errorf("Id = %v", got)
 	}
 }
+
+func TestListsPassFilters(t *testing.T) {
+	q := "?all=1&filters=" + url.QueryEscape(`{"name":{"web":true}}`)
+	for _, tt := range []struct {
+		path string
+		want []string
+	}{
+		{"/v1.54/containers/json" + q, []string{"container", "ls", "--format", "json", "--filter", "name=web", "--all"}},
+		{"/v1.54/images/json" + q, []string{"image", "ls", "--format", "json", "--filter", "name=web", "--all"}},
+		{"/v1.54/volumes" + q, []string{"volume", "ls", "--format", "json", "--filter", "name=web"}},
+	} {
+		s, rec := newTestServer(t, fakewslc.Fake{Stdout: "[]"})
+		if w := do(s, http.MethodGet, tt.path, ""); w.Code != http.StatusOK {
+			t.Errorf("GET %s = %d: %s", tt.path, w.Code, w.Body)
+			continue
+		}
+		if got := rec.Calls()[0]; !slices.Equal(got, tt.want) {
+			t.Errorf("GET %s: wslc call = %q, want %q", tt.path, got, tt.want)
+		}
+		if w := do(s, http.MethodGet, strings.SplitN(tt.path, "?", 2)[0]+"?filters=nope", ""); w.Code != http.StatusBadRequest {
+			t.Errorf("GET %s with bad filters = %d, want 400", tt.path, w.Code)
+		}
+	}
+}
+
+func TestContainerRenameNotImplemented(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{})
+	w := do(s, http.MethodPost, "/v1.54/containers/web/rename?name=web2", "")
+	if w.Code != http.StatusNotImplemented {
+		t.Fatalf("rename = %d, want 501", w.Code)
+	}
+	if calls := rec.Calls(); len(calls) != 0 {
+		t.Errorf("rename should not call wslc, got %q", calls)
+	}
+}

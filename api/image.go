@@ -17,7 +17,16 @@ func (s *Server) imagesList(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	out, err := s.WSL.ImageList("--format", "json")
+	filters, err := filterArgs(c.Query("filters"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	opts := append([]string{"--format", "json"}, filters...)
+	if c.Query("all") == "1" || c.Query("all") == "true" {
+		opts = append(opts, "--all")
+	}
+	out, err := s.WSL.ImageList(opts...)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return

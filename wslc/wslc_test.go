@@ -79,9 +79,6 @@ func TestCommandLines(t *testing.T) {
 		{"ContainerKill with signal", func(w *WSLContainer) (string, error) {
 			return w.ContainerKill("web", "TERM")
 		}, []string{"container", "kill", "--signal", "TERM", "web"}},
-		{"ContainerRename", func(w *WSLContainer) (string, error) {
-			return w.ContainerRename("old", "new")
-		}, []string{"container", "rename", "old", "new"}},
 		{"ContainerRemove force", func(w *WSLContainer) (string, error) {
 			return w.ContainerRemove("web", true, "--volumes")
 		}, []string{"container", "rm", "--force", "--volumes", "web"}},

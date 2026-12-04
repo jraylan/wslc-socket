@@ -228,10 +228,6 @@ func (w *WSLContainer) ContainerWait(name string, opts ...string) (string, error
 	return w.buildCmd(Container, args...)
 }
 
-func (w *WSLContainer) ContainerRename(oldName, newName string) (string, error) {
-	return w.buildCmd(Container, "rename", oldName, newName)
-}
-
 func (w *WSLContainer) ContainerRemove(name string, force bool, opts ...string) (string, error) {
 	args := []string{"rm"}
 	if force {

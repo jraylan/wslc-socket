@@ -23,7 +23,12 @@ func (s *Server) containersList(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	opts := []string{"--format", "json"}
+	filters, err := filterArgs(c.Query("filters"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	opts := append([]string{"--format", "json"}, filters...)
 	if c.Query("all") == "1" || c.Query("all") == "true" {
 		opts = append(opts, "--all")
 	}
@@ -402,14 +407,8 @@ func (s *Server) containerRename(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := s.lookupContainerName(c.Param("id"))
-	newName := c.Query("name")
-	if _, err := s.WSL.ContainerRename(name, newName); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
-	s.Store.Register(newName)
-	c.Status(http.StatusNoContent)
+	// wslc (3.0.5) has no `container rename`.
+	c.JSON(http.StatusNotImplemented, gin.H{"message": ERROR_RENAME_UNSUPPORTED})
 }
 
 func (s *Server) containerLogs(c *gin.Context) {

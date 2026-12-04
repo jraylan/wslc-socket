@@ -14,7 +14,12 @@ func (s *Server) volumesList(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	out, err := s.WSL.VolumeList("--format", "json")
+	filters, err := filterArgs(c.Query("filters"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	out, err := s.WSL.VolumeList(append([]string{"--format", "json"}, filters...)...)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
