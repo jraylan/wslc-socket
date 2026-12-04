@@ -33,6 +33,20 @@ const (
 // WSLContainer is the entrypoint for invoking wslc.exe.
 type WSLContainer struct {
 	Binary string // path to wslc.exe; defaults to "wslc.exe" when empty
+	// Session, when set, is passed as `--session` to every call. wslc keeps
+	// separate sessions for elevated and non-elevated processes of a user
+	// (wslc-cli-admin-<user> and wslc-cli-<user>); a service runs elevated
+	// and would otherwise land in the admin one, away from your containers.
+	Session string
+}
+
+// globalArgs returns the options that must come before the command group;
+// wslc rejects --session anywhere else.
+func (w *WSLContainer) globalArgs() []string {
+	if w.Session == "" {
+		return nil
+	}
+	return []string{"--session", w.Session}
 }
 
 func NewWSLContainer(bin string) (w *WSLContainer) {
@@ -60,7 +74,8 @@ func (w *WSLContainer) buildCmd(group Group, args ...string) (string, error) {
 
 // buildCmdStdin is buildCmd with stdin wired to r (nil means no input).
 func (w *WSLContainer) buildCmdStdin(r io.Reader, group Group, args ...string) (string, error) {
-	full := append([]string{string(group)}, args...)
+	full := append(w.globalArgs(), string(group))
+	full = append(full, args...)
 	cmd := exec.Command(w.BinaryOrDefault(), full...)
 	cmd.Stdin = r
 	var stdout, stderr bytes.Buffer
@@ -71,6 +86,10 @@ func (w *WSLContainer) buildCmdStdin(r io.Reader, group Group, args ...string) (
 	took := time.Since(start)
 	if err != nil {
 		errText := strings.TrimSpace(stderr.String())
+		if w.Session != "" && strings.Contains(errText, "WSLC_E_SESSION_NOT_FOUND") {
+			errText = fmt.Sprintf("wslc session %q doesn't exist yet; it is created the first time "+
+				"that user runs wslc from a non-elevated terminal. %s", w.Session, errText)
+		}
 		// Callers turn most failures into an HTTP error, and a missing
 		// container or file is routine for clients that probe, so the
 		// details stay at debug level.
@@ -87,8 +106,9 @@ func (w *WSLContainer) buildCmdStdin(r io.Reader, group Group, args ...string) (
 // stdin/stdout themselves (attach, exec, events). It logs the call at debug
 // level; the caller is responsible for logging how it ended.
 func (w *WSLContainer) Command(args ...string) *exec.Cmd {
-	slog.Debug("wslc stream", "args", RedactArgs(args))
-	return exec.Command(w.BinaryOrDefault(), args...)
+	full := append(w.globalArgs(), args...)
+	slog.Debug("wslc stream", "args", RedactArgs(full))
+	return exec.Command(w.BinaryOrDefault(), full...)
 }
 
 func exitCode(err error) int {

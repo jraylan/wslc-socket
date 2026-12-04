@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wsl3-socket/common"
@@ -393,6 +394,33 @@ func normalizeObjectSlice(v any) []map[string]any {
 	return out
 }
 
+// createdUnix reads the creation time from a wslc list entry: either a
+// numeric "Created" or a "CreatedAt" string like "2026-12-03 23:55:05 -0300 BRT".
+func createdUnix(o map[string]any) int64 {
+	if n, ok := o["Created"].(float64); ok {
+		return int64(n)
+	}
+	s := str(o["CreatedAt"])
+	for _, layout := range []string{"2006-01-02 15:04:05 -0700 MST", "2006-01-02 15:04:05 -0700", time.RFC3339Nano} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Unix()
+		}
+	}
+	return 0
+}
+
+// unquoteCommand drops the quotes wslc puts around Command in list output;
+// Docker clients add their own when printing it.
+func unquoteCommand(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if u, err := strconv.Unquote(s); err == nil {
+			return u
+		}
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
 func normalizeContainerSummary(o map[string]any) gin.H {
 	name := str(o["Name"])
 	if name == "" {
@@ -420,8 +448,8 @@ func normalizeContainerSummary(o map[string]any) gin.H {
 		"Names":    names,
 		"Image":    str(o["Image"]),
 		"ImageID":  str(o["ImageID"]),
-		"Command":  str(o["Command"]),
-		"Created":  int64(0),
+		"Command":  unquoteCommand(str(o["Command"])),
+		"Created":  createdUnix(o),
 		"Status":   str(o["Status"]),
 		"State":    str(o["State"]),
 		"Ports":    normalizeObjectSlice(o["Ports"]),

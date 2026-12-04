@@ -58,7 +58,7 @@ func (s *Server) imagesList(c *gin.Context) {
 			"ParentId":    str(o["ParentId"]),
 			"RepoTags":    tags,
 			"RepoDigests": []string{},
-			"Created":     int64(0),
+			"Created":     createdUnix(o),
 			"Size":        size,
 			"VirtualSize": size,
 			"Labels":      map[string]string{},

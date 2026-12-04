@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 )
 
 func TestListenEndpointTCP(t *testing.T) {
@@ -74,5 +75,43 @@ func TestListenEndpointNamedPipe(t *testing.T) {
 func TestVersionDefault(t *testing.T) {
 	if strings.TrimSpace(version) == "" {
 		t.Fatal("version must have a non-empty default")
+	}
+}
+
+// The pipe must carry an explicit DACL naming the process user. With the
+// default DACL a service's pipe only admits the service's logon session, and
+// the user's own terminal gets "permission denied".
+func TestPipeDACLGrantsProcessUser(t *testing.T) {
+	name := fmt.Sprintf(`\\.\pipe\wsl3-socket-acl-%d`, time.Now().UnixNano())
+	ln, _, err := listenEndpoint(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	// Reading the DACL opens the pipe as a client, which needs a pending Accept.
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	sd, err := windows.GetNamedSecurityInfo(name, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("read pipe security: %v", err)
+	}
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := sd.String()
+	for _, want := range []string{"D:P", ";;;SY)", ";;;BA)", ";;;" + tu.User.Sid.String() + ")"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("pipe DACL %q lacks %q", got, want)
+		}
 	}
 }

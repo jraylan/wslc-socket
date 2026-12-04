@@ -197,3 +197,45 @@ func TestErrorDoesNotLeakEnvValues(t *testing.T) {
 		t.Errorf("error message leaks the env value: %v", err)
 	}
 }
+
+// --session is a global option: wslc rejects it anywhere but right after the
+// binary name.
+func TestSessionComesFirst(t *testing.T) {
+	bin, rec := fakewslc.Install(t, fakewslc.Fake{})
+	w := &WSLContainer{Binary: bin, Session: "wslc-cli-me"}
+
+	if _, err := w.ContainerList("--all"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.Last(); !reflect.DeepEqual(got, []string{"--session", "wslc-cli-me", "container", "ls", "--all"}) {
+		t.Errorf("buildCmd args = %q", got)
+	}
+
+	if err := w.ContainerExecCommand("web", []string{"id"}).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.Last(); !reflect.DeepEqual(got, []string{"--session", "wslc-cli-me", "container", "exec", "web", "id"}) {
+		t.Errorf("Command args = %q", got)
+	}
+}
+
+func TestNoSessionNoFlag(t *testing.T) {
+	bin, rec := fakewslc.Install(t, fakewslc.Fake{})
+	if _, err := NewWSLContainer(bin).ContainerList(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.Last(); got[0] != "container" {
+		t.Errorf("args = %q, want no --session", got)
+	}
+}
+
+func TestSessionNotFoundHint(t *testing.T) {
+	bin, _ := fakewslc.Install(t, fakewslc.Fake{
+		Stderr:   "Session not found: 'wslc-cli-me'\nError code: WSLC_E_SESSION_NOT_FOUND",
+		ExitCode: 1,
+	})
+	_, err := (&WSLContainer{Binary: bin, Session: "wslc-cli-me"}).ContainerList()
+	if err == nil || !strings.Contains(err.Error(), "non-elevated terminal") {
+		t.Errorf("error = %v, want a hint about creating the session", err)
+	}
+}

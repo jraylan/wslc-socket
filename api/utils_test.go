@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jraylan/wsl3-socket/common"
 	"github.com/jraylan/wsl3-socket/storage"
@@ -479,4 +480,37 @@ func TestBuildCreateArgs(t *testing.T) {
 			t.Errorf("opts = %q", opts)
 		}
 	})
+}
+
+func TestCreatedUnix(t *testing.T) {
+	want := time.Date(2026, 12, 4, 2, 55, 5, 0, time.UTC).Unix()
+	cases := []map[string]any{
+		{"CreatedAt": "2026-12-03 23:55:05 -0300 BRT"},
+		{"CreatedAt": "2026-12-03 23:55:05 -0300"},
+		{"CreatedAt": "2026-12-04T02:55:05Z"},
+		{"Created": float64(want)},
+	}
+	for _, o := range cases {
+		if got := createdUnix(o); got != want {
+			t.Errorf("createdUnix(%v) = %d, want %d", o, got, want)
+		}
+	}
+	if got := createdUnix(map[string]any{"CreatedAt": "yesterday"}); got != 0 {
+		t.Errorf("unparseable date gave %d, want 0", got)
+	}
+}
+
+func TestUnquoteCommand(t *testing.T) {
+	cases := map[string]string{
+		`"tail -f /dev/null"`:    "tail -f /dev/null",
+		`"sh -c \"echo hi\""`:    `sh -c "echo hi"`,
+		"nginx -g 'daemon off;'": "nginx -g 'daemon off;'",
+		`"`:                      `"`,
+		"":                       "",
+	}
+	for in, want := range cases {
+		if got := unquoteCommand(in); got != want {
+			t.Errorf("unquoteCommand(%q) = %q, want %q", in, got, want)
+		}
+	}
 }

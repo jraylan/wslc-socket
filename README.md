@@ -80,6 +80,26 @@ curl.exe http://127.0.0.1:2375/v1.57/containers/json
 
 The TCP listener has no TLS and no authentication. Bind it to `127.0.0.1`, never `0.0.0.0`, unless you want anyone on the network to run containers on your machine.
 
+## Running as a Windows service
+
+From an elevated terminal:
+
+```powershell
+.\wsl3-socket.exe service install -- -linux-engine
+.\wsl3-socket.exe service start
+```
+
+Anything after `--` is passed to the service as its flags, checked at install time. The service starts automatically (delayed) and restarts itself after a failure.
+
+By default it runs as **you**, and `install` asks for your password. That's deliberate: `wslc` keeps containers per user, so a service running as LocalSystem would see its own, empty set of containers instead of yours. `install` also grants your account the "Log on as a service" right. Pass `-user` to pick another account. Accounts that sign in only with Windows Hello or a PIN need a password set before Windows can start a service with them, and if you change your password later, run `uninstall` and `install` again.
+
+Logs go to Event Viewer, under Windows Logs > Application with source `wsl3-socket`.
+
+```powershell
+.\wsl3-socket.exe service stop
+.\wsl3-socket.exe service uninstall
+```
+
 ## API coverage
 
 API versions `v1.54` through `v1.57` are routed, plus the unversioned `/_ping`. Implemented groups:
