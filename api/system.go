@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -197,45 +199,138 @@ func (s *Server) translateEvent(in map[string]any) gin.H {
 	}
 }
 
+// systemDf answers GET /system/df in the API's current shape (v1.53 and
+// later): one usage block per object type, with the items only when
+// verbose is set. `type` limits the answer to the types asked for.
 func (s *Server) systemDf(c *gin.Context) {
 	writeDefaultHeader(c.Header)
 	if c.Request.Method != "GET" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	imgOut, _ := s.WSL.ImageList("--format", "json")
-	rawImages, _ := parseJSONLines(imgOut)
-	images := make([]map[string]any, 0, len(rawImages))
-	for _, img := range rawImages {
-		cp := make(map[string]any, len(img))
-		for k, v := range img {
-			cp[k] = v
+	types := c.QueryArray("type")
+	want := func(t string) bool { return len(types) == 0 || slices.Contains(types, t) }
+	verbose := c.Query("verbose") == "1" || c.Query("verbose") == "true"
+	resp := gin.H{}
+
+	if want("image") {
+		images, _ := s.imageSummaries()
+		u := diskUsage{}
+		for _, img := range images {
+			size, _ := img["Size"].(int64)
+			u.add(size, img["Containers"].(int64) > 0)
 		}
-		cp["Labels"] = normalizeStringMap(img["Labels"])
-		images = append(images, cp)
+		resp["ImageUsage"] = u.json(verbose, images)
 	}
 
-	ctrOut, _ := s.WSL.ContainerList("--format", "json")
-	rawContainers, _ := parseJSONLines(ctrOut)
-	containers := make([]gin.H, 0, len(rawContainers))
-	for _, ctr := range rawContainers {
-		containers = append(containers, normalizeContainerSummary(ctr))
+	if want("container") || want("volume") {
+		out, _ := s.WSL.ContainerList("--all", "--size", "--format", "json")
+		rows, _ := parseJSONLines(out)
+
+		if want("container") {
+			containers := make([]gin.H, 0, len(rows))
+			u := diskUsage{}
+			for _, row := range rows {
+				ctr := normalizeContainerSummary(row)
+				rw, rootFs := containerSizes(str(row["Size"]))
+				ctr["SizeRw"], ctr["SizeRootFs"] = rw, rootFs
+				containers = append(containers, ctr)
+				u.add(rw, str(row["State"]) == "running")
+			}
+			resp["ContainerUsage"] = u.json(verbose, containers)
+		}
+
+		if want("volume") {
+			refs := s.volumeRefCounts(rows)
+			volOut, _ := s.WSL.VolumeList("--format", "json")
+			rawVolumes, _ := parseJSONLines(volOut)
+			volumes := make([]map[string]any, 0, len(rawVolumes))
+			u := diskUsage{}
+			for _, raw := range rawVolumes {
+				vol := normalizeVolumeObj(raw)
+				n := refs[str(vol["Name"])]
+				// wslc doesn't report volume sizes; -1 is the API's "unknown".
+				vol["UsageData"] = gin.H{"Size": -1, "RefCount": n}
+				volumes = append(volumes, vol)
+				u.add(0, n > 0)
+			}
+			resp["VolumeUsage"] = u.json(verbose, volumes)
+		}
 	}
 
-	volOut, _ := s.WSL.VolumeList("--format", "json")
-	rawVolumes, _ := parseJSONLines(volOut)
-	volumes := make([]map[string]any, 0, len(rawVolumes))
-	for _, vol := range rawVolumes {
-		volumes = append(volumes, normalizeVolumeObj(vol))
+	if want("build-cache") {
+		resp["BuildCacheUsage"] = diskUsage{}.json(verbose, []any{})
 	}
+	c.JSON(http.StatusOK, resp)
+}
 
-	c.JSON(http.StatusOK, gin.H{
-		"LayersSize": 0,
-		"Images":     images,
-		"Containers": containers,
-		"Volumes":    volumes,
-		"BuildCache": []any{},
-	})
+// diskUsage accumulates one of /system/df's usage blocks.
+type diskUsage struct {
+	total, active, size, reclaimable int64
+}
+
+func (u *diskUsage) add(size int64, active bool) {
+	u.total++
+	u.size += size
+	if active {
+		u.active++
+	} else {
+		u.reclaimable += size
+	}
+}
+
+func (u diskUsage) json(verbose bool, items any) gin.H {
+	h := gin.H{
+		"TotalCount":  u.total,
+		"ActiveCount": u.active,
+		"TotalSize":   u.size,
+		"Reclaimable": u.reclaimable,
+	}
+	if verbose {
+		h["Items"] = items
+	}
+	return h
+}
+
+// containerSizes reads `container ls --size`'s "0B (virtual 1.64GB)": the
+// writable layer, and the whole root filesystem.
+func containerSizes(s string) (rw, rootFs int64) {
+	rwText, virtual, _ := strings.Cut(s, "(virtual")
+	rw = parseHumanSize(rwText)
+	rootFs = parseHumanSize(strings.TrimSuffix(strings.TrimSpace(virtual), ")"))
+	if rootFs == 0 {
+		rootFs = rw
+	}
+	return rw, rootFs
+}
+
+// volumeRefCounts counts the containers that mount each volume. The list
+// truncates mount names, so they come from one inspect of every container.
+func (s *Server) volumeRefCounts(rows []map[string]any) map[string]int {
+	refs := map[string]int{}
+	names := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if n := str(row["Names"]); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return refs
+	}
+	out, err := s.WSL.ContainerInspectAll(names...)
+	if err != nil {
+		return refs
+	}
+	objs, _ := parseJSONLines(out)
+	for _, o := range objs {
+		mounts, _ := o["Mounts"].([]any)
+		for _, m := range mounts {
+			if mm, ok := m.(map[string]any); ok && str(mm["Type"]) == "volume" {
+				refs[str(mm["Name"])]++
+			}
+		}
+	}
+	return refs
 }
 
 func (s *Server) systemPrune(c *gin.Context) {

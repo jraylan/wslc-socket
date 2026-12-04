@@ -244,6 +244,12 @@ func (w *WSLContainer) ContainerList(opts ...string) (string, error) {
 	return w.buildCmd(Container, args...)
 }
 
+// ContainerInspectAll inspects several containers in one call and returns a
+// JSON array with one object per container.
+func (w *WSLContainer) ContainerInspectAll(names ...string) (string, error) {
+	return w.buildCmd(Container, append([]string{"inspect"}, names...)...)
+}
+
 func (w *WSLContainer) ContainerInspect(name string, opts ...string) (string, error) {
 	args := append([]string{"inspect"}, opts...)
 	args = append(args, name)
@@ -423,6 +429,12 @@ func (w *WSLContainer) ImageInspect(name string, opts ...string) (string, error)
 	args := append([]string{"inspect"}, opts...)
 	args = append(args, name)
 	return w.buildCmd(Image, args...)
+}
+
+// ImageInspectAll inspects several images in one call and returns a JSON
+// array with one object per image.
+func (w *WSLContainer) ImageInspectAll(refs ...string) (string, error) {
+	return w.buildCmd(Image, append([]string{"inspect"}, refs...)...)
 }
 
 func (w *WSLContainer) ImageHistory(name string) (string, error) {

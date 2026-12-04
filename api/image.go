@@ -22,57 +22,14 @@ func (s *Server) imagesList(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	opts := append([]string{"--format", "json"}, filters...)
+	opts := filters
 	if c.Query("all") == "1" || c.Query("all") == "true" {
 		opts = append(opts, "--all")
 	}
-	out, err := s.WSL.ImageList(opts...)
+	result, err := s.imageSummaries(opts...)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
-	}
-	objs, _ := parseJSONLines(out)
-	if objs == nil {
-		c.JSON(http.StatusOK, []any{})
-		return
-	}
-	// Normalize each entry to Docker's /images/json schema
-	result := make([]gin.H, 0, len(objs))
-	for _, o := range objs {
-		tags := []string{}
-		if rt, ok := o["RepoTags"].([]any); ok {
-			for _, t := range rt {
-				tags = append(tags, str(t))
-			}
-		}
-		if len(tags) == 0 && str(o["Repository"]) != "" {
-			tags = append(tags, str(o["Repository"])+":"+str(o["Tag"]))
-		}
-		if len(tags) == 0 {
-			tags = []string{"<none>:<none>"}
-		}
-		id := str(o["Id"])
-		if id == "" {
-			id = str(o["ID"])
-		}
-		if id == "" {
-			id = common.Sha256Hex(tags[0])
-		}
-		size := int64(0)
-		if sz, ok := o["Size"].(float64); ok {
-			size = int64(sz)
-		}
-		result = append(result, gin.H{
-			"Id":          id,
-			"ParentId":    str(o["ParentId"]),
-			"RepoTags":    tags,
-			"RepoDigests": []string{},
-			"Created":     createdUnix(o),
-			"Size":        size,
-			"VirtualSize": size,
-			"Labels":      map[string]string{},
-			"Containers":  -1,
-		})
 	}
 	c.JSON(http.StatusOK, result)
 }
