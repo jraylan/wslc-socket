@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/common"
-	"github.com/jraylan/wsl3-socket/storage"
+	"github.com/jraylan/wslc-socket/common"
+	"github.com/jraylan/wslc-socket/storage"
 )
 
 func (s *Server) containersList(c *gin.Context) {
@@ -750,7 +750,7 @@ func (s *Server) containerArchivePut(c *gin.Context) {
 	// fails with "unexpected EOF" on larger archives (a 22 MB tar did; the
 	// same bytes from a file went through). Go only passes the handle
 	// straight to the child when Stdin is an *os.File, so spool it first.
-	spool, err := os.CreateTemp("", "wsl3-socket-put-*.tar")
+	spool, err := os.CreateTemp("", "wslc-socket-put-*.tar")
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return

@@ -36,7 +36,7 @@ func TestListenEndpointBadTCP(t *testing.T) {
 }
 
 func TestListenEndpointNamedPipe(t *testing.T) {
-	name := fmt.Sprintf("wsl3-socket-test-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("wslc-socket-test-%d", time.Now().UnixNano())
 	want := `\\.\pipe\` + name
 
 	for _, endpoint := range []string{want, "npipe:////./pipe/" + name} {
@@ -82,7 +82,7 @@ func TestVersionDefault(t *testing.T) {
 // default DACL a service's pipe only admits the service's logon session, and
 // the user's own terminal gets "permission denied".
 func TestPipeDACLGrantsProcessUser(t *testing.T) {
-	name := fmt.Sprintf(`\\.\pipe\wsl3-socket-acl-%d`, time.Now().UnixNano())
+	name := fmt.Sprintf(`\\.\pipe\wslc-socket-acl-%d`, time.Now().UnixNano())
 	ln, _, err := listenEndpoint(name)
 	if err != nil {
 		t.Fatal(err)

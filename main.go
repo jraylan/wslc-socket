@@ -16,7 +16,7 @@ import (
 
 	"github.com/Microsoft/go-winio"
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/api"
+	"github.com/jraylan/wslc-socket/api"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )

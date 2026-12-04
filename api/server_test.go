@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/common"
-	"github.com/jraylan/wsl3-socket/internal/fakewslc"
+	"github.com/jraylan/wslc-socket/common"
+	"github.com/jraylan/wslc-socket/internal/fakewslc"
 )
 
 func TestMain(m *testing.M) {
@@ -124,7 +124,7 @@ func TestVersion(t *testing.T) {
 	if len(comps) != 2 {
 		t.Fatalf("Components = %v", comps)
 	}
-	if shim := comps[1].(map[string]any); shim["Name"] != "wsl3-socket" || shim["Version"] != "v1.1.0" ||
+	if shim := comps[1].(map[string]any); shim["Name"] != "wslc-socket" || shim["Version"] != "v1.1.0" ||
 		shim["Details"].(map[string]any)["GitCommit"] != "068313c" {
 		t.Errorf("shim component = %v", shim)
 	}
@@ -156,7 +156,7 @@ func TestVersionFallsBackToShimVersion(t *testing.T) {
 
 	s, _ := newTestServer(t, fakewslc.Fake{ExitCode: 1})
 	body := decode[map[string]any](t, do(s, http.MethodGet, "/v1.57/version", ""))
-	if body["Version"] != "wsl3-socket/v1.1.0" {
+	if body["Version"] != "wslc-socket/v1.1.0" {
 		t.Errorf("Version = %v, want the shim version when wslc can't tell", body["Version"])
 	}
 }

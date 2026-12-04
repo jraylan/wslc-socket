@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/common"
+	"github.com/jraylan/wslc-socket/common"
 )
 
 var apiHeader = map[string]string{

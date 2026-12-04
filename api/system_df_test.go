@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/jraylan/wsl3-socket/internal/fakewslc"
+	"github.com/jraylan/wslc-socket/internal/fakewslc"
 )
 
 func TestContainerSizes(t *testing.T) {

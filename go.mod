@@ -1,4 +1,4 @@
-module github.com/jraylan/wsl3-socket
+module github.com/jraylan/wslc-socket
 
 go 1.26.0
 

@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/internal/fakewslc"
+	"github.com/jraylan/wslc-socket/internal/fakewslc"
 )
 
 func captureLogs(t *testing.T, level slog.Level) *bytes.Buffer {

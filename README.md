@@ -1,4 +1,4 @@
-# wsl3-socket
+# wslc-socket
 
 A small Windows service that speaks the Docker Engine API and runs everything through `wslc.exe` (WSL Containers). Point the Docker CLI, Docker Compose, VS Code or any other Docker client at it, and the calls end up as `wslc` commands instead of hitting a Docker daemon.
 
@@ -11,24 +11,24 @@ It's a shim, not a reimplementation of Docker. Each request is translated into o
 
 ## Install
 
-Grab `wsl3-socket.exe` from the [Releases](https://github.com/jraylan/wsl3-socket/releases) page. Each release ships a `.sha256` file and a GitHub build provenance attestation, so you can check the binary before running it:
+Grab `wslc-socket.exe` from the [Releases](https://github.com/jraylan/wslc-socket/releases) page. Each release ships a `.sha256` file and a GitHub build provenance attestation, so you can check the binary before running it:
 
 ```powershell
-gh attestation verify .\wsl3-socket.exe --repo jraylan/wsl3-socket
+gh attestation verify .\wslc-socket.exe --repo jraylan/wslc-socket
 ```
 
 Or build it yourself:
 
 ```powershell
-git clone https://github.com/jraylan/wsl3-socket
-cd wsl3-socket
-go build -trimpath -ldflags "-s -w -X main.version=dev" -o wsl3-socket.exe .
+git clone https://github.com/jraylan/wslc-socket
+cd wslc-socket
+go build -trimpath -ldflags "-s -w -X main.version=dev" -o wslc-socket.exe .
 ```
 
 ## Usage
 
 ```
-wsl3-socket.exe [-addr <endpoint>] [-linux-engine] [-wsl <path>] [-debug] [-version]
+wslc-socket.exe [-addr <endpoint>] [-linux-engine] [-wsl <path>] [-debug] [-version]
 ```
 
 | Flag | Default | What it does |
@@ -46,7 +46,7 @@ The default pipe is the same one Docker Desktop uses. If Docker Desktop is runni
 Start the shim on the default pipe:
 
 ```powershell
-.\wsl3-socket.exe
+.\wslc-socket.exe
 # Listening in \\.\pipe\docker_engine (arg: \\.\pipe\docker_engine)
 ```
 
@@ -63,7 +63,7 @@ docker rm -f web
 To keep it off the default pipe, listen on TCP and tell the client where to look:
 
 ```powershell
-.\wsl3-socket.exe -addr tcp://127.0.0.1:2375
+.\wslc-socket.exe -addr tcp://127.0.0.1:2375
 ```
 
 ```powershell
@@ -85,19 +85,19 @@ The TCP listener has no TLS and no authentication. Bind it to `127.0.0.1`, never
 From an elevated terminal:
 
 ```powershell
-.\wsl3-socket.exe service install -- -linux-engine
-.\wsl3-socket.exe service start
+.\wslc-socket.exe service install -- -linux-engine
+.\wslc-socket.exe service start
 ```
 
 Anything after `--` is passed to the service as its flags, checked at install time. The service starts automatically (delayed) and restarts itself after a failure.
 
 By default it runs as **you**, and `install` asks for your password. That's deliberate: `wslc` keeps containers per user, so a service running as LocalSystem would see its own, empty set of containers instead of yours. `install` also grants your account the "Log on as a service" right. Pass `-user` to pick another account. Accounts that sign in only with Windows Hello or a PIN need a password set before Windows can start a service with them, and if you change your password later, run `uninstall` and `install` again.
 
-Logs go to Event Viewer, under Windows Logs > Application with source `wsl3-socket`.
+Logs go to Event Viewer, under Windows Logs > Application with source `wslc-socket`.
 
 ```powershell
-.\wsl3-socket.exe service stop
-.\wsl3-socket.exe service uninstall
+.\wslc-socket.exe service stop
+.\wslc-socket.exe service uninstall
 ```
 
 ## API coverage
@@ -138,7 +138,7 @@ Pull requests that touch `.go` files, `go.mod` or `go.sum` run `go vet` and `go 
 
 Versions come from [release-please](https://github.com/googleapis/release-please). It reads [Conventional Commits](https://www.conventionalcommits.org/) on `main` and keeps a release PR open with the next version and the `CHANGELOG.md` entry. `fix:` bumps the patch version, `feat:` the minor, and a `!` after the type or a `BREAKING CHANGE:` footer the major. Merging that PR tags the release and calls the build.
 
-The build lives in `.github/workflows/build.yaml`. It runs when release-please creates a release or when someone publishes one by hand, and it cross-compiles `wsl3-socket.exe` for `windows/amd64` on Linux, stamps the tag into `main.version`, attests the binary and attaches it to the release. You can also run the workflow by hand from the Actions tab with a tag; leave the tag empty and you only get a workflow artifact.
+The build lives in `.github/workflows/build.yaml`. It runs when release-please creates a release or when someone publishes one by hand, and it cross-compiles `wslc-socket.exe` for `windows/amd64` on Linux, stamps the tag into `main.version`, attests the binary and attaches it to the release. You can also run the workflow by hand from the Actions tab with a tag; leave the tag empty and you only get a workflow artifact.
 
 ## License
 

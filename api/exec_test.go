@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jraylan/wsl3-socket/internal/fakewslc"
-	"github.com/jraylan/wsl3-socket/storage"
+	"github.com/jraylan/wslc-socket/internal/fakewslc"
+	"github.com/jraylan/wslc-socket/storage"
 )
 
 func TestExecOpts(t *testing.T) {

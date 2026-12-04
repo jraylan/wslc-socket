@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/jraylan/wsl3-socket/internal/fakewslc"
+	"github.com/jraylan/wslc-socket/internal/fakewslc"
 )
 
 func TestParseHumanSize(t *testing.T) {

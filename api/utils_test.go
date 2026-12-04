@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jraylan/wsl3-socket/common"
-	"github.com/jraylan/wsl3-socket/storage"
+	"github.com/jraylan/wslc-socket/common"
+	"github.com/jraylan/wslc-socket/storage"
 )
 
 func TestDockerStdioFrame(t *testing.T) {

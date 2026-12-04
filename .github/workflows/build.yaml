@@ -24,7 +24,7 @@ env:
   GOOS: windows
   GOARCH: amd64
   CGO_ENABLED: "0"
-  BINARY_NAME: wsl3-socket.exe
+  BINARY_NAME: wslc-socket.exe
 
 jobs:
   build-and-attest:
@@ -65,7 +65,7 @@ jobs:
           subject-path: dist/${{ env.BINARY_NAME }}
 
       # Ship the Sigstore bundle too, so the binary can be verified offline:
-      #   gh attestation verify wsl3-socket.exe --bundle wsl3-socket.exe.sigstore.json --repo <owner>/<repo>
+      #   gh attestation verify wslc-socket.exe --bundle wslc-socket.exe.sigstore.json --repo <owner>/<repo>
       - name: Copy attestation bundle
         env:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}

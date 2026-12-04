@@ -10,8 +10,8 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/storage"
-	"github.com/jraylan/wsl3-socket/wslc"
+	"github.com/jraylan/wslc-socket/storage"
+	"github.com/jraylan/wslc-socket/wslc"
 )
 
 // BuildInfo describes this binary; main fills it in at startup.
@@ -22,7 +22,7 @@ type BuildInfo struct {
 }
 
 // Build is reported by /version (Git commit, Built) and as the
-// "wsl3-socket" component.
+// "wslc-socket" component.
 var Build = BuildInfo{Version: "dev"}
 
 type Server struct {
@@ -42,7 +42,7 @@ func (s *Server) engineVersion() string {
 		v, err := s.WSL.Version()
 		if err != nil {
 			slog.Warn("could not read the wslc version", "err", err)
-			v = "wsl3-socket/" + Build.Version
+			v = "wslc-socket/" + Build.Version
 		}
 		s.engineVer = v
 	})

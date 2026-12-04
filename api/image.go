@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/common"
+	"github.com/jraylan/wslc-socket/common"
 )
 
 func (s *Server) imagesList(c *gin.Context) {

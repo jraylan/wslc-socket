@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jraylan/wsl3-socket/common"
+	"github.com/jraylan/wslc-socket/common"
 )
 
 // ExecConfig is what a client asked for in POST /containers/{id}/exec.

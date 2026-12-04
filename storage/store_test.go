@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/jraylan/wsl3-socket/common"
+	"github.com/jraylan/wslc-socket/common"
 )
 
 func TestRegisterAndName(t *testing.T) {

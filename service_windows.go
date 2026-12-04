@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	serviceName        = "wsl3-socket"
-	serviceDisplayName = "wsl3-socket"
+	serviceName        = "wslc-socket"
+	serviceDisplayName = "wslc-socket"
 	serviceDescription = "Docker Engine API on top of wslc.exe (WSL containers)."
 
 	// localSystem is how the service account is spelled for LocalSystem;
@@ -81,7 +81,7 @@ func (h *serviceHandler) Execute(_ []string, r <-chan svc.ChangeRequest, s chan<
 }
 
 // runAsService is main's path when the SCM started the process. Logs go to
-// the Windows Event Log (Application, source "wsl3-socket").
+// the Windows Event Log (Application, source "wslc-socket").
 func runAsService(o options) error {
 	level := setupLogging(o.debug)
 	if elog, err := eventlog.Open(serviceName); err == nil {
@@ -136,10 +136,10 @@ func (w eventLogWriter) Write(p []byte) (int, error) {
 }
 
 const serviceUsage = `Usage:
-  wsl3-socket service install [-user ACCOUNT] [-- server flags]
-  wsl3-socket service uninstall
-  wsl3-socket service start
-  wsl3-socket service stop
+  wslc-socket service install [-user ACCOUNT] [-- server flags]
+  wslc-socket service uninstall
+  wslc-socket service start
+  wslc-socket service stop
 
 install registers the service to start automatically and run as ACCOUNT
 (default: you), using that user's non-elevated wslc session
@@ -148,7 +148,7 @@ A service running as another account, LocalSystem included, sees a
 different set of containers.
 Server flags after "--" are the same as when running in a console, e.g.:
 
-  wsl3-socket service install -- -linux-engine
+  wslc-socket service install -- -linux-engine
 
 All of these need an elevated (administrator) terminal.`
 

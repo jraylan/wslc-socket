@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/common"
+	"github.com/jraylan/wslc-socket/common"
 )
 
 func (s *Server) ping(c *gin.Context) {
@@ -29,7 +29,7 @@ func (s *Server) version(c *gin.Context) {
 		return
 	}
 	// The Engine is wslc. It doesn't report a commit, so GitCommit stays
-	// empty there; the shim's own commit goes in the wsl3-socket component.
+	// empty there; the shim's own commit goes in the wslc-socket component.
 	engine := s.engineVersion()
 	c.JSON(http.StatusOK, gin.H{
 		"Version":       engine,
@@ -54,7 +54,7 @@ func (s *Server) version(c *gin.Context) {
 				},
 			},
 			{
-				"Name":    "wsl3-socket",
+				"Name":    "wslc-socket",
 				"Version": Build.Version,
 				"Details": gin.H{
 					"GitCommit": Build.Commit,

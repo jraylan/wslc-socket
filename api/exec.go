@@ -13,7 +13,7 @@ import (
 	"sync"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jraylan/wsl3-socket/storage"
+	"github.com/jraylan/wslc-socket/storage"
 )
 
 // Content types Docker uses for hijacked streams.
