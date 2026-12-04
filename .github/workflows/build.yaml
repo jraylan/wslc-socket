@@ -56,9 +56,17 @@ jobs:
           (cd dist && sha256sum "${BINARY_NAME}" > "${BINARY_NAME}.sha256")
 
       - name: Generate build provenance attestation
+        id: attest
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/${{ env.BINARY_NAME }}
+
+      # Ship the Sigstore bundle too, so the binary can be verified offline:
+      #   gh attestation verify wsl3-socket.exe --bundle wsl3-socket.exe.sigstore.json --repo <owner>/<repo>
+      - name: Copy attestation bundle
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "${BUNDLE_PATH}" "dist/${BINARY_NAME}.sigstore.json"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
@@ -72,5 +80,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${VERSION}" "dist/${BINARY_NAME}" "dist/${BINARY_NAME}.sha256" \
+          if ! gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::There is no GitHub release for ${VERSION}, only the tag. Releases come from merging the release-please PR; to build a hand-made tag, publish a release for it first. The binary is still in this run's artifacts."
+            exit 1
+          fi
+          gh release upload "${VERSION}" \
+            "dist/${BINARY_NAME}" \
+            "dist/${BINARY_NAME}.sha256" \
+            "dist/${BINARY_NAME}.sigstore.json" \
             --repo "${GITHUB_REPOSITORY}" --clobber
+
+      - name: Link attestation in release notes
+        if: github.event_name == 'release' || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+        run: |
+          marker="Build attestation:"
+          gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body > notes.md
+          # Drop the line from an earlier run of this workflow ($(...) also trims
+          # trailing blank lines), then append the current one.
+          body="$(grep -v "^${marker}" notes.md || true)"
+          printf '%s\n\n%s %s\n' "${body}" "${marker}" "${ATTESTATION_URL}" > notes.new.md
+          gh release edit "${VERSION}" --repo "${GITHUB_REPOSITORY}" --notes-file notes.new.md
