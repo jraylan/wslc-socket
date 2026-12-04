@@ -108,8 +108,17 @@ func TestPipeDACLGrantsProcessUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows prints well-known accounts by alias, e.g. the built-in
+	// Administrator (RID 500, which CI runners use) as "LA" instead of its
+	// SID, so ask it how it spells the process user.
+	owner, err := windows.SecurityDescriptorFromString("O:" + tu.User.Sid.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustee := strings.TrimPrefix(owner.String(), "O:")
+
 	got := sd.String()
-	for _, want := range []string{"D:P", ";;;SY)", ";;;BA)", ";;;" + tu.User.Sid.String() + ")"} {
+	for _, want := range []string{"D:P", ";;;SY)", ";;;BA)", ";;;" + trustee + ")"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("pipe DACL %q lacks %q", got, want)
 		}
