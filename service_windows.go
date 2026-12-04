@@ -88,6 +88,15 @@ func runAsService(o options) error {
 		defer elog.Close()
 		slog.SetDefault(slog.New(slog.NewTextHandler(eventLogWriter{elog}, &slog.HandlerOptions{Level: level})))
 	}
+	// Without this, wslc reports E_ACCESSDENIED on every container state
+	// change it has just made; see grantUserDefaultDacl. Not fatal: reads
+	// still work.
+	if before, after, err := grantUserDefaultDacl(); err != nil {
+		slog.Warn("could not add the user to the token's default DACL; container create/start/stop/rm will report access denied",
+			"err", err, "before", before)
+	} else {
+		slog.Info("token default DACL", "before", before, "after", after)
+	}
 	err := svc.Run(serviceName, &serviceHandler{
 		run:         func(ctx context.Context) error { return run(ctx, o) },
 		stopTimeout: 10 * time.Second,
