@@ -16,7 +16,13 @@ func TestGrantUserDefaultDacl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ace := "(A;;GA;;;" + tu.User.Sid.String() + ")"
+	// SDDL writes well-known accounts by alias (the built-in Administrator
+	// that CI runs as is "LA"), so render the expected entry the same way.
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;" + tu.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ace := strings.TrimPrefix(sd.String(), "D:")
 	if !strings.Contains(after, ace) {
 		t.Errorf("default DACL after = %q, want it to contain %q", after, ace)
 	}
