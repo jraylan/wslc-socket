@@ -116,7 +116,7 @@ Pull requests that touch `.go` files, `go.mod` or `go.sum` run `go vet` and `go 
 
 ## Releases
 
-Versions come from [release-please](https://github.com/googleapis/release-please). It reads [Conventional Commits](https://www.conventionalcommits.org/) on `main` and keeps a release PR open with the next version and the `CHANGELOG.md` entry. While the project is below 1.0, `feat:` bumps the minor version and `fix:` the patch; a `!` or `BREAKING CHANGE:` footer also only bumps the minor. Merging that PR tags the release and calls the build.
+Versions come from [release-please](https://github.com/googleapis/release-please). It reads [Conventional Commits](https://www.conventionalcommits.org/) on `main` and keeps a release PR open with the next version and the `CHANGELOG.md` entry. `fix:` bumps the patch version, `feat:` the minor, and a `!` after the type or a `BREAKING CHANGE:` footer the major. Merging that PR tags the release and calls the build.
 
 The build lives in `.github/workflows/build.yaml`. It runs when release-please creates a release or when someone publishes one by hand, and it cross-compiles `wsl3-socket.exe` for `windows/amd64` on Linux, stamps the tag into `main.version`, attests the binary and attaches it to the release. You can also run the workflow by hand from the Actions tab with a tag; leave the tag empty and you only get a workflow artifact.
 
