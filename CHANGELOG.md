@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/jraylan/wslc-socket/compare/v1.0.0...v1.1.0) (2026-12-04)
+
+
+### Features
+
+* run as a Windows service ([068313c](https://github.com/jraylan/wslc-socket/commit/068313caed34230e35990da7ee4cf46ab98739b4))
+
 ## 1.0.0 (2026-12-04)
 
 
