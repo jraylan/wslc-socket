@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -459,6 +460,21 @@ func normalizeContainerSummary(o map[string]any) gin.H {
 	}
 }
 
+// networkSummaryKeys maps the fields of `wslc network ls --format json`, the
+// CLI's summary, to their names in the API's Network object.
+var networkSummaryKeys = map[string]string{
+	"ID":        "Id",
+	"CreatedAt": "Created",
+	"IPv4":      "EnableIPv4",
+	"IPv6":      "EnableIPv6",
+}
+
+// networkBoolKeys are the API's boolean Network fields. The CLI summary
+// prints them as "true"/"false", which Docker clients refuse to decode.
+var networkBoolKeys = []string{"Internal", "Attachable", "Ingress", "ConfigOnly", "EnableIPv4", "EnableIPv6"}
+
+// normalizeNetworkObj turns either a `network inspect` object or a
+// `network ls` summary line into the API's Network object.
 func normalizeNetworkObj(o map[string]any) map[string]any {
 	if o == nil {
 		return map[string]any{}
@@ -467,9 +483,87 @@ func normalizeNetworkObj(o map[string]any) map[string]any {
 	for k, v := range o {
 		out[k] = v
 	}
+	for from, to := range networkSummaryKeys {
+		if v, ok := out[from]; ok {
+			delete(out, from)
+			if _, has := out[to]; !has {
+				out[to] = v
+			}
+		}
+	}
+	for _, k := range networkBoolKeys {
+		if v, ok := out[k]; ok {
+			out[k] = boolValue(v)
+		}
+	}
+	if s, ok := out["Created"].(string); ok {
+		out["Created"] = rfc3339(s)
+	}
 	out["Labels"] = normalizeStringMap(o["Labels"])
 	out["Options"] = normalizeStringMap(o["Options"])
 	out["IPAM"] = normalizeObjectMap(o["IPAM"])
 	out["Containers"] = normalizeObjectMap(o["Containers"])
 	return out
+}
+
+// boolValue reads a JSON bool that may arrive as a string.
+func boolValue(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		b, _ := strconv.ParseBool(strings.TrimSpace(x))
+		return b
+	}
+	return false
+}
+
+// rfc3339 rewrites a CLI timestamp such as "2026-12-04 03:56:26.517740956
+// +0000 UTC" in the RFC 3339 form the API uses; anything else is returned
+// as is.
+func rfc3339(s string) string {
+	for _, layout := range []string{"2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02 15:04:05.999999999 -0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.Format(time.RFC3339Nano)
+		}
+	}
+	return s
+}
+
+// filterArgs turns the API's `filters` query parameter into wslc
+// `--filter key=value` options. Docker sends {"key":{"value":true}}; old
+// clients send {"key":["value"]}. Repeating a key means OR in both.
+func filterArgs(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var byKey map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &byKey); err != nil {
+		return nil, fmt.Errorf("invalid filters: %w", err)
+	}
+	keys := make([]string, 0, len(byKey))
+	for k := range byKey {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var args []string
+	for _, k := range keys {
+		var values []string
+		var set map[string]bool
+		if err := json.Unmarshal(byKey[k], &set); err == nil {
+			for v, on := range set {
+				if on {
+					values = append(values, v)
+				}
+			}
+		} else if err := json.Unmarshal(byKey[k], &values); err != nil {
+			return nil, fmt.Errorf("invalid filters: %q is neither an object nor a list", k)
+		}
+		sort.Strings(values)
+		for _, v := range values {
+			args = append(args, "--filter", k+"="+v)
+		}
+	}
+	return args, nil
 }

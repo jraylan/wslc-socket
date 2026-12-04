@@ -490,6 +490,12 @@ func (w *WSLContainer) NetworkInspect(name string, opts ...string) (string, erro
 	return w.buildCmd(Network, args...)
 }
 
+// NetworkInspectAll inspects several networks in one call and returns a JSON
+// array with one object per network.
+func (w *WSLContainer) NetworkInspectAll(names ...string) (string, error) {
+	return w.buildCmd(Network, append([]string{"inspect"}, names...)...)
+}
+
 // NetworkConnect attaches a container to a network.
 // opts may carry --alias, --ip, --ip6, --link, --link-local-ip.
 func (w *WSLContainer) NetworkConnect(network, container string, opts ...string) (string, error) {

@@ -514,3 +514,26 @@ func TestUnquoteCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterArgs(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want []string
+	}{
+		{"", nil},
+		{`{"name":{"probe":true}}`, []string{"--filter", "name=probe"}},
+		{`{"label":{"a=1":true,"b":true,"off":false},"driver":["bridge"]}`,
+			[]string{"--filter", "driver=bridge", "--filter", "label=a=1", "--filter", "label=b"}},
+	}
+	for _, tt := range tests {
+		got, err := filterArgs(tt.raw)
+		if err != nil || !slices.Equal(got, tt.want) {
+			t.Errorf("filterArgs(%q) = %q, %v; want %q", tt.raw, got, err, tt.want)
+		}
+	}
+	for _, bad := range []string{`not json`, `{"name":"probe"}`} {
+		if _, err := filterArgs(bad); err == nil {
+			t.Errorf("filterArgs(%q): want an error", bad)
+		}
+	}
+}

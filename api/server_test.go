@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -475,5 +476,86 @@ func TestContainerInspectUnwrapsArray(t *testing.T) {
 	}
 	if got["State"].(map[string]any)["Running"] != true {
 		t.Errorf("State = %v", got["State"])
+	}
+}
+
+// wslc 3.0.5 prints the network summary with booleans as strings.
+const networkSummaryLine = `{"CreatedAt":"2026-12-04 03:56:26.517740956 +0000 UTC","Driver":"bridge","ID":"301f4c7da41b","IPv4":"true","IPv6":"false","Internal":"false","Labels":"","Name":"bridge","Scope":"local"}`
+
+func TestNetworksListDecodesAsDockerNetworks(t *testing.T) {
+	// The fake answers both `ls` and `inspect` with the summary, which is
+	// also the fallback when inspect gives nothing usable.
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: networkSummaryLine + "\n"})
+	w := do(s, http.MethodGet, "/v1.54/networks", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /networks = %d: %s", w.Code, w.Body)
+	}
+	// The fields Docker clients decode into typed struct fields.
+	type network struct {
+		Name       string
+		Id         string
+		Created    time.Time
+		Internal   bool
+		EnableIPv4 bool
+		EnableIPv6 bool
+		Labels     map[string]string
+	}
+	nets := decode[[]network](t, w)
+	if len(nets) != 1 {
+		t.Fatalf("got %d networks: %s", len(nets), w.Body)
+	}
+	n := nets[0]
+	if n.Name != "bridge" || n.Id != "301f4c7da41b" || n.Internal || !n.EnableIPv4 || n.EnableIPv6 {
+		t.Errorf("network = %+v", n)
+	}
+	if want := time.Date(2026, 12, 4, 3, 56, 26, 517740956, time.UTC); !n.Created.Equal(want) {
+		t.Errorf("Created = %v, want %v", n.Created, want)
+	}
+
+	calls := rec.Calls()
+	if len(calls) != 2 || !slices.Equal(calls[1], []string{"network", "inspect", "bridge"}) {
+		t.Errorf("wslc calls = %q, want ls then inspect bridge", calls)
+	}
+}
+
+func TestNormalizeNetworkObjKeepsInspectFields(t *testing.T) {
+	got := normalizeNetworkObj(map[string]any{
+		"Id":         "301f4c7da41ba476",
+		"Created":    "2026-12-04T03:56:26.517740956Z",
+		"Internal":   true,
+		"EnableIPv4": true,
+		"Attachable": false,
+	})
+	if got["Id"] != "301f4c7da41ba476" || got["Internal"] != true || got["EnableIPv4"] != true ||
+		got["Attachable"] != false || got["Created"] != "2026-12-04T03:56:26.517740956Z" {
+		t.Errorf("normalizeNetworkObj = %v", got)
+	}
+}
+
+func TestNetworksListPassesFilters(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "[]"})
+	q := url.QueryEscape(`{"label":{"com.docker.compose.project=demo":true}}`)
+	if w := do(s, http.MethodGet, "/v1.54/networks?filters="+q, ""); w.Code != http.StatusOK {
+		t.Fatalf("GET /networks = %d: %s", w.Code, w.Body)
+	}
+	want := []string{"network", "ls", "--format", "json", "--filter", "label=com.docker.compose.project=demo"}
+	if got := rec.Calls()[0]; !slices.Equal(got, want) {
+		t.Errorf("wslc call = %q, want %q", got, want)
+	}
+	if w := do(s, http.MethodGet, "/v1.54/networks?filters=nope", ""); w.Code != http.StatusBadRequest {
+		t.Errorf("bad filters = %d, want 400", w.Code)
+	}
+}
+
+func TestNetworkCreateReadsIDFromInspect(t *testing.T) {
+	// wslc create prints the name; the fake answers inspect with the same
+	// text, so the ID falls back to the name's hash instead of panicking.
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "probe-net\n"})
+	w := do(s, http.MethodPost, "/v1.54/networks/create", `{"Name":"probe-net"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST /networks/create = %d: %s", w.Code, w.Body)
+	}
+	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("probe-net") {
+		t.Errorf("Id = %v", got)
 	}
 }

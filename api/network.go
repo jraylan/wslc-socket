@@ -14,12 +14,33 @@ func (s *Server) networksList(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	out, err := s.WSL.NetworkList("--format", "json")
+	filters, err := filterArgs(c.Query("filters"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	out, err := s.WSL.NetworkList(append([]string{"--format", "json"}, filters...)...)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
 	rawObjs, _ := parseJSONLines(out)
+	// `ls` gives only the CLI's summary (short ID, no IPAM or Options);
+	// `inspect` has the whole Network object, so ask for all of them at once.
+	// If that fails (a network went away in between), the summary will do.
+	names := make([]string, 0, len(rawObjs))
+	for _, o := range rawObjs {
+		if n := str(o["Name"]); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) > 0 {
+		if full, err := s.WSL.NetworkInspectAll(names...); err == nil {
+			if fullObjs, err := parseJSONLines(full); err == nil && len(fullObjs) == len(names) {
+				rawObjs = fullObjs
+			}
+		}
+	}
 	objs := make([]map[string]any, 0, len(rawObjs))
 	for _, o := range rawObjs {
 		objs = append(objs, normalizeNetworkObj(o))
@@ -43,7 +64,7 @@ func (s *Server) networkInspect(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, obj)
+	c.JSON(http.StatusOK, normalizeNetworkObj(obj))
 }
 
 func (s *Server) networkCreate(c *gin.Context) {
@@ -95,11 +116,20 @@ func (s *Server) networkCreate(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	obj, _ := parseJSON(out)
-	id := str(obj["Id"])
+	// wslc prints just the name; the ID comes from inspect.
+	id := ""
+	if obj, err := parseJSON(out); err == nil {
+		id = str(obj["Id"])
+	}
+	if id == "" {
+		if full, err := s.WSL.NetworkInspect(req.Name); err == nil {
+			if obj, err := parseJSON(full); err == nil {
+				id = str(obj["Id"])
+			}
+		}
+	}
 	if id == "" {
 		id = common.Sha256Hex(req.Name)
-		obj["Id"] = id
 	}
 	c.JSON(http.StatusCreated, gin.H{
 		"Id":      id,
