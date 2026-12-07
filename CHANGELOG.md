@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/jraylan/wslc-socket/compare/v1.1.2...v1.2.0) (2026-12-07)
+
+
+### Features
+
+* add support to compose ([666f422](https://github.com/jraylan/wslc-socket/commit/666f4221be0417f686d12d02f18407e984bbad3a))
+
 ## [1.1.2](https://github.com/jraylan/wslc-socket/compare/v1.1.1...v1.1.2) (2026-12-04)
 
 
