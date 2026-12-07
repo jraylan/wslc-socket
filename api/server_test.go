@@ -594,3 +594,171 @@ func TestContainerRenameNotImplemented(t *testing.T) {
 		t.Errorf("rename should not call wslc, got %q", calls)
 	}
 }
+
+func TestImageRoutesWithSlashes(t *testing.T) {
+	const img = "moby/buildkit:buildx-stable-1"
+	const multi = "ghcr.io/org/repo:v1"
+
+	t.Run("inspect", func(t *testing.T) {
+		for _, ref := range []string{img, multi} {
+			s, rec := newTestServer(t, fakewslc.Fake{Stdout: `[{"Id":"sha256:abc","RepoTags":["` + ref + `"]}]`})
+			w := do(s, http.MethodGet, "/v1.57/images/"+ref+"/json", "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET /images/%s/json = %d: %s", ref, w.Code, w.Body)
+			}
+			got := decode[map[string]any](t, w)
+			if got["Id"] != "sha256:abc" {
+				t.Errorf("Id = %v, want sha256:abc", got["Id"])
+			}
+			if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"image", "inspect", ref}) {
+				t.Errorf("wslc calls = %q, want image inspect %s", calls, ref)
+			}
+		}
+	})
+
+	t.Run("history", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{Stdout: `{"Id":"sha256:abc"}` + "\n"})
+		w := do(s, http.MethodGet, "/v1.57/images/"+img+"/history", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET history = %d: %s", w.Code, w.Body)
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"image", "history", img}) {
+			t.Errorf("wslc calls = %q", calls)
+		}
+	})
+
+	t.Run("tag", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{})
+		w := do(s, http.MethodPost, "/v1.57/images/"+img+"/tag?repo=myrepo&tag=v2", "")
+		if w.Code != http.StatusCreated {
+			t.Fatalf("POST tag = %d: %s", w.Code, w.Body)
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"image", "tag", img, "myrepo:v2"}) {
+			t.Errorf("wslc calls = %q", calls)
+		}
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{})
+		w := do(s, http.MethodDelete, "/v1.57/images/"+img+"?force=1", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("DELETE = %d: %s", w.Code, w.Body)
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"image", "rm", "--force", img}) {
+			t.Errorf("wslc calls = %q", calls)
+		}
+	})
+
+	t.Run("distribution", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{})
+		w := do(s, http.MethodGet, "/v1.57/distribution/"+img+"/json", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET distribution = %d: %s", w.Code, w.Body)
+		}
+	})
+
+	t.Run("method not allowed and unknown", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{})
+		if w := do(s, http.MethodPost, "/v1.57/images/"+img+"/json", ""); w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("POST inspect = %d, want 405", w.Code)
+		}
+		if w := do(s, http.MethodGet, "/v1.57/unknown/path", ""); w.Code != http.StatusNotFound {
+			t.Errorf("GET unknown = %d, want 404", w.Code)
+		}
+	})
+}
+
+func TestInspectAllEntities(t *testing.T) {
+	t.Run("container with size", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{Stdout: `[{"Id":"c1","Name":"/web"}]`})
+		w := do(s, http.MethodGet, "/v1.57/containers/web/json?size=1", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("container inspect = %d: %s", w.Code, w.Body)
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"container", "inspect", "--size", "web"}) {
+			t.Errorf("wslc calls = %q", calls)
+		}
+	})
+
+	t.Run("volume", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{Stdout: `[{"Name":"vol1","Driver":"guest","Scope":"local"}]`})
+		w := do(s, http.MethodGet, "/v1.57/volumes/vol1", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("volume inspect = %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		if got["Name"] != "vol1" {
+			t.Errorf("Name = %v", got["Name"])
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"volume", "inspect", "vol1"}) {
+			t.Errorf("wslc calls = %q", calls)
+		}
+	})
+
+	t.Run("network", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{Stdout: `[{"Name":"bridge","Id":"net1","Internal":false}]`})
+		w := do(s, http.MethodGet, "/v1.57/networks/bridge", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("network inspect = %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		if got["Id"] != "net1" {
+			t.Errorf("Id = %v", got["Id"])
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"network", "inspect", "bridge"}) {
+			t.Errorf("wslc calls = %q", calls)
+		}
+	})
+}
+
+func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "Step 1/1 : FROM alpine\nSuccessfully built\n"})
+	q := "?t=dev-web:latest&dockerfile=Dockerfile.dev&target=prod&nocache=1&pull=1&buildargs=" +
+		url.QueryEscape(`{"ENV":"prod"}`) + "&labels=" + url.QueryEscape(`{"app":"web"}`)
+	w := do(s, http.MethodPost, "/v1.57/build"+q, "tar-bytes")
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /build = %d: %s", w.Code, w.Body)
+	}
+	want := []string{
+		"image", "build",
+		"--tag", "dev-web:latest",
+		"--file", "Dockerfile.dev",
+		"--target", "prod",
+		"--no-cache",
+		"--pull",
+		"--build-arg", "ENV=prod",
+		"--label", "app=web",
+		"-",
+	}
+	if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], want) {
+		t.Errorf("wslc calls = %q, want %q", calls, want)
+	}
+	if !strings.Contains(w.Body.String(), `"stream":"Successfully built\n"`) {
+		t.Errorf("body = %s, want stream output", w.Body.String())
+	}
+}
+
+func TestContainerWait(t *testing.T) {
+	t.Run("exited container returns exit code", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{Stdout: `[{"State":{"Running":false,"Status":"exited","ExitCode":42}}]`})
+		w := do(s, http.MethodPost, "/v1.57/containers/web/wait", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("wait = %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		if got["StatusCode"] != float64(42) {
+			t.Errorf("StatusCode = %v, want 42", got["StatusCode"])
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"container", "inspect", "web"}) {
+			t.Errorf("wslc calls = %q", calls)
+		}
+	})
+
+	t.Run("missing container returns 404", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{ExitCode: 1})
+		w := do(s, http.MethodPost, "/v1.57/containers/missing/wait", "")
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("wait missing = %d, want 404", w.Code)
+		}
+	})
+}

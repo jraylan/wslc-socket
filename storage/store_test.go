@@ -19,6 +19,9 @@ func TestRegisterAndName(t *testing.T) {
 	if !ok || name != "web" {
 		t.Fatalf("Name(%s) = %q, %v; want \"web\", true", id, name, ok)
 	}
+	if short, ok := s.Name(id[:12]); !ok || short != "web" {
+		t.Fatalf("Name(%s) = %q, %v; want \"web\", true", id[:12], short, ok)
+	}
 }
 
 func TestRegisterIsIdempotent(t *testing.T) {

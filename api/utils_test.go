@@ -428,6 +428,7 @@ func TestBuildCreateArgs(t *testing.T) {
 					"/data:/var/lib/data",
 					"/conf:/etc/nginx:ro",
 					`C:\Users\dev\site:/usr/share/nginx/html:ro,z`,
+					"dev_postgres_data:/var/lib/postgresql/data",
 					"/var/run/docker.sock:/var/run/docker.sock",
 					"/run/user/podman.sock:/sock",
 					"novolume",
@@ -449,17 +450,69 @@ func TestBuildCreateArgs(t *testing.T) {
 			"--mount", "type=bind,source=/data,target=/var/lib/data",
 			"--mount", "type=bind,source=/conf,target=/etc/nginx,readonly",
 			"--mount", `type=bind,source=C:\Users\dev\site,target=/usr/share/nginx/html,readonly`,
+			"--mount", "type=volume,source=dev_postgres_data,target=/var/lib/postgresql/data",
 			"--mount", "type=volume,source=cache,target=/cache,readonly",
 			"--publish", "8080:80",
 			"--network", "backend",
 			"--restart", "on-failure:3",
 			"--rm",
-			"--privileged",
 			"--cap-add", "NET_ADMIN",
 			"--cap-drop", "MKNOD",
 		}
 		if !slices.Equal(opts, want) {
 			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
+		}
+	})
+
+	t.Run("networking config aliases and ip", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			HostConfig: &hostConfig{NetworkMode: "dev_default"},
+			NetworkingConfig: &networkingConfig{
+				EndpointsConfig: map[string]*endpointConfig{
+					"dev_default": {
+						Aliases:    []string{"dev-db-1", "db"},
+						IPAMConfig: &endpointIPAMConfig{IPv4Address: "172.23.0.10"},
+					},
+				},
+			},
+		})
+		want := []string{
+			"--network", "dev_default",
+			"--network-alias", "dev-db-1",
+			"--network-alias", "db",
+			"--ip", "172.23.0.10",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts = %q, want %q", opts, want)
+		}
+	})
+
+	t.Run("healthcheck flags", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			Healthcheck: &healthConfig{
+				Test:        []string{"CMD-SHELL", "pg_isready -U postgres"},
+				Interval:    int64(5 * time.Second),
+				Timeout:     int64(3 * time.Second),
+				StartPeriod: int64(10 * time.Second),
+				Retries:     5,
+			},
+		})
+		want := []string{
+			"--health-cmd", "pg_isready -U postgres",
+			"--health-interval", "5s",
+			"--health-timeout", "3s",
+			"--health-start-period", "10s",
+			"--health-retries", "5",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts = %q, want %q", opts, want)
+		}
+	})
+
+	t.Run("unless-stopped maps to always", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{HostConfig: &hostConfig{RestartPolicy: restartPolicy{Name: "unless-stopped"}}})
+		if want := []string{"--restart", "always"}; !slices.Equal(opts, want) {
+			t.Errorf("opts = %q, want %q", opts, want)
 		}
 	})
 

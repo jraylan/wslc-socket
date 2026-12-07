@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -71,8 +72,31 @@ type containerCreateRequest struct {
 	WorkingDir   string              `json:"WorkingDir,omitempty"`
 	Labels       map[string]string   `json:"Labels,omitempty"`
 	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
-	StopSignal   string              `json:"StopSignal,omitempty"`
-	HostConfig   *hostConfig         `json:"HostConfig,omitempty"`
+	StopSignal       string              `json:"StopSignal,omitempty"`
+	Healthcheck      *healthConfig       `json:"Healthcheck,omitempty"`
+	HostConfig       *hostConfig         `json:"HostConfig,omitempty"`
+	NetworkingConfig *networkingConfig   `json:"NetworkingConfig,omitempty"`
+}
+
+type networkingConfig struct {
+	EndpointsConfig map[string]*endpointConfig `json:"EndpointsConfig,omitempty"`
+}
+
+type endpointConfig struct {
+	IPAMConfig *endpointIPAMConfig `json:"IPAMConfig,omitempty"`
+	Aliases    []string            `json:"Aliases,omitempty"`
+}
+
+type endpointIPAMConfig struct {
+	IPv4Address string `json:"IPv4Address,omitempty"`
+}
+
+type healthConfig struct {
+	Test        []string `json:"Test,omitempty"`
+	Interval    int64    `json:"Interval,omitempty"`
+	Timeout     int64    `json:"Timeout,omitempty"`
+	StartPeriod int64    `json:"StartPeriod,omitempty"`
+	Retries     int      `json:"Retries,omitempty"`
 }
 
 type hostConfig struct {
@@ -159,6 +183,37 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 	for k, v := range req.Labels {
 		opts = append(opts, "--label", k+"="+v)
 	}
+	if req.Healthcheck != nil {
+		hc := req.Healthcheck
+		if len(hc.Test) > 0 {
+			switch hc.Test[0] {
+			case "NONE":
+				opts = append(opts, "--no-healthcheck")
+			case "CMD-SHELL":
+				if len(hc.Test) > 1 {
+					opts = append(opts, "--health-cmd", hc.Test[1])
+				}
+			case "CMD":
+				if len(hc.Test) > 1 {
+					opts = append(opts, "--health-cmd", strings.Join(hc.Test[1:], " "))
+				}
+			default:
+				opts = append(opts, "--health-cmd", strings.Join(hc.Test, " "))
+			}
+		}
+		if hc.Interval > 0 {
+			opts = append(opts, "--health-interval", time.Duration(hc.Interval).String())
+		}
+		if hc.Timeout > 0 {
+			opts = append(opts, "--health-timeout", time.Duration(hc.Timeout).String())
+		}
+		if hc.StartPeriod > 0 {
+			opts = append(opts, "--health-start-period", time.Duration(hc.StartPeriod).String())
+		}
+		if hc.Retries > 0 {
+			opts = append(opts, "--health-retries", strconv.Itoa(hc.Retries))
+		}
+	}
 	if req.HostConfig != nil {
 		hc := req.HostConfig
 		for _, b := range hc.Binds {
@@ -166,7 +221,11 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 			if !ok || src == "/var/run/docker.sock" || strings.HasSuffix(src, ".sock") {
 				continue
 			}
-			spec := "type=bind,source=" + src + ",target=" + dst
+			mountType := "volume"
+			if strings.ContainsAny(src, "/\\") || (len(src) >= 2 && src[1] == ':') {
+				mountType = "bind"
+			}
+			spec := "type=" + mountType + ",source=" + src + ",target=" + dst
 			if slices.Contains(strings.Split(mode, ","), "ro") {
 				spec += ",readonly"
 			}
@@ -193,7 +252,10 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 		}
 		if hc.RestartPolicy.Name != "" {
 			r := hc.RestartPolicy.Name
-			if hc.RestartPolicy.MaximumRetryCount > 0 && r == "on-failure" {
+			switch {
+			case r == "unless-stopped":
+				r = "always"
+			case hc.RestartPolicy.MaximumRetryCount > 0 && r == "on-failure":
 				r = fmt.Sprintf("on-failure:%d", hc.RestartPolicy.MaximumRetryCount)
 			}
 			opts = append(opts, "--restart", r)
@@ -202,13 +264,39 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 			opts = append(opts, "--rm")
 		}
 		if hc.Privileged {
-			opts = append(opts, "--privileged")
+			slog.Debug("wslc container create has no --privileged; ignoring", "image", req.Image)
 		}
 		for _, c := range hc.CapAdd {
 			opts = append(opts, "--cap-add", c)
 		}
 		for _, c := range hc.CapDrop {
 			opts = append(opts, "--cap-drop", c)
+		}
+	}
+	if req.NetworkingConfig != nil && len(req.NetworkingConfig.EndpointsConfig) > 0 {
+		netNames := make([]string, 0, len(req.NetworkingConfig.EndpointsConfig))
+		for k := range req.NetworkingConfig.EndpointsConfig {
+			netNames = append(netNames, k)
+		}
+		sort.Strings(netNames)
+		hasNetworkFlag := slices.Contains(opts, "--network")
+		for _, netName := range netNames {
+			ep := req.NetworkingConfig.EndpointsConfig[netName]
+			if ep == nil {
+				continue
+			}
+			if !hasNetworkFlag && netName != "" && netName != "default" && netName != "host" {
+				opts = append(opts, "--network", netName)
+				hasNetworkFlag = true
+			}
+			for _, alias := range ep.Aliases {
+				if alias != "" {
+					opts = append(opts, "--network-alias", alias)
+				}
+			}
+			if ep.IPAMConfig != nil && ep.IPAMConfig.IPv4Address != "" {
+				opts = append(opts, "--ip", ep.IPAMConfig.IPv4Address)
+			}
 		}
 	}
 	cmdArgs = append(cmdArgs, req.Cmd...)
@@ -267,7 +355,11 @@ func (s *Server) containerInspect(c *gin.Context) {
 	}
 	id := c.Param("id")
 	name := s.lookupContainerName(id)
-	out, err := s.WSL.ContainerInspect(name)
+	var opts []string
+	if c.Query("size") == "1" || c.Query("size") == "true" {
+		opts = append(opts, "--size")
+	}
+	out, err := s.WSL.ContainerInspect(name, opts...)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
 		return
@@ -375,31 +467,76 @@ func (s *Server) containerUnpause(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+var waitPollInterval = 200 * time.Millisecond
+
 func (s *Server) containerWait(c *gin.Context) {
 	writeDefaultHeader(c.Header)
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := s.lookupContainerName(c.Param("id"))
 	condition := c.Query("condition")
 	if condition == "" {
 		condition = "not-running"
 	}
-	_, err := s.WSL.ContainerWait(name, "--condition", condition)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"StatusCode": 1,
-			"Error": gin.H{
-				"Message": err.Error(),
-			},
-		})
+	switch condition {
+	case "not-running", "next-exit", "removed":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"message": "Invalid wait condition: " + condition})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"StatusCode": 0,
-		"Error":      nil,
-	})
+
+	name := s.lookupContainerName(c.Param("id"))
+	ctx := c.Request.Context()
+	seen := false
+	seenRunning := false
+
+	for {
+		out, err := s.WSL.ContainerInspect(name)
+		if err != nil {
+			if !seen {
+				c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+				return
+			}
+			// Container disappeared after we saw it (e.g. --rm or removed).
+			c.JSON(http.StatusOK, gin.H{"StatusCode": 0, "Error": nil})
+			return
+		}
+		seen = true
+
+		if obj, perr := parseJSON(out); perr == nil {
+			state, _ := obj["State"].(map[string]any)
+			running, _ := state["Running"].(bool)
+			status := strings.ToLower(str(state["Status"]))
+			if running {
+				seenRunning = true
+			}
+			exitCode := 0
+			if v, ok := state["ExitCode"].(float64); ok {
+				exitCode = int(v)
+			}
+			switch condition {
+			case "not-running":
+				if !running {
+					c.JSON(http.StatusOK, gin.H{"StatusCode": exitCode, "Error": nil})
+					return
+				}
+			case "next-exit":
+				if !running && (seenRunning || status == "exited" || status == "dead") {
+					c.JSON(http.StatusOK, gin.H{"StatusCode": exitCode, "Error": nil})
+					return
+				}
+			}
+		}
+
+		timer := time.NewTimer(waitPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func (s *Server) containerRename(c *gin.Context) {

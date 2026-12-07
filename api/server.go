@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
@@ -76,6 +78,8 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 	for v := MIN_API_MINOR_VERSION; v <= CURRENT_API_MINOR_VERSION; v++ {
 		s.createApiRouter(API_MAJOR_VERSION, v)
 	}
+
+	s.engine.NoRoute(s.handleNoRoute)
 
 	return
 }
@@ -152,4 +156,66 @@ func (s *Server) createApiRouter(major int, minor int) {
 
 func (s *Server) Listen(listener net.Listener) error {
 	return s.engine.RunListener(listener)
+}
+
+// handleNoRoute dispatches versioned routes whose entity name contains slashes
+// (e.g. /v1.57/images/moby/buildkit:buildx-stable-1/json), which Gin's
+// single-segment :name parameter cannot match.
+func (s *Server) handleNoRoute(c *gin.Context) {
+	rel, ok := stripAPIVersion(c.Request.URL.Path)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+		return
+	}
+	if strings.HasPrefix(rel, "/images/") {
+		rest := strings.TrimPrefix(rel, "/images/")
+		switch rest {
+		case "", "json", "create", "search", "load", "get", "prune":
+			c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+			return
+		}
+		for _, suffix := range []struct {
+			ext string
+			fn  func(*gin.Context, string)
+		}{
+			{"/json", s.imageInspectByName},
+			{"/history", s.imageHistoryByName},
+			{"/tag", s.imageTagByName},
+			{"/push", s.imagePushByName},
+			{"/get", s.imageGetByName},
+		} {
+			if strings.HasSuffix(rest, suffix.ext) {
+				if name := strings.TrimSuffix(rest, suffix.ext); name != "" {
+					suffix.fn(c, name)
+					return
+				}
+			}
+		}
+		s.imageDeleteByName(c, rest)
+		return
+	}
+	if strings.HasPrefix(rel, "/distribution/") && strings.HasSuffix(rel, "/json") {
+		if name := strings.TrimSuffix(strings.TrimPrefix(rel, "/distribution/"), "/json"); name != "" {
+			s.distributionInspectByName(c, name)
+			return
+		}
+	}
+	c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+}
+
+func stripAPIVersion(path string) (string, bool) {
+	prefix := fmt.Sprintf("/v%d.", API_MAJOR_VERSION)
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return "", false
+	}
+	minor, err := strconv.Atoi(rest[:slash])
+	if err != nil || minor < MIN_API_MINOR_VERSION || minor > CURRENT_API_MINOR_VERSION {
+		return "", false
+	}
+	return rest[slash:], true
 }

@@ -77,11 +77,14 @@ func (s *Server) imagesCreate(c *gin.Context) {
 }
 
 func (s *Server) imageInspect(c *gin.Context) {
+	s.imageInspectByName(c, c.Param("name"))
+}
+
+func (s *Server) imageInspectByName(c *gin.Context, name string) {
 	if c.Request.Method != "GET" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := c.Param("name")
 	out, err := s.WSL.ImageInspect(name)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
@@ -100,11 +103,14 @@ func (s *Server) imageInspect(c *gin.Context) {
 }
 
 func (s *Server) imageHistory(c *gin.Context) {
+	s.imageHistoryByName(c, c.Param("name"))
+}
+
+func (s *Server) imageHistoryByName(c *gin.Context, name string) {
 	if c.Request.Method != "GET" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := c.Param("name")
 	out, err := s.WSL.ImageHistory(name)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"message": err.Error()})
@@ -119,11 +125,14 @@ func (s *Server) imageHistory(c *gin.Context) {
 }
 
 func (s *Server) imageTag(c *gin.Context) {
+	s.imageTagByName(c, c.Param("name"))
+}
+
+func (s *Server) imageTagByName(c *gin.Context, name string) {
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := c.Param("name")
 	repo := c.Query("repo")
 	tag := c.Query("tag")
 	dst := repo
@@ -138,11 +147,14 @@ func (s *Server) imageTag(c *gin.Context) {
 }
 
 func (s *Server) imagePush(c *gin.Context) {
+	s.imagePushByName(c, c.Param("name"))
+}
+
+func (s *Server) imagePushByName(c *gin.Context, name string) {
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := c.Param("name")
 	out, err := s.WSL.ImagePush(name)
 	c.Header("Content-Type", "application/json")
 	c.Status(http.StatusOK)
@@ -168,11 +180,14 @@ func (s *Server) imagePush(c *gin.Context) {
 }
 
 func (s *Server) imageDelete(c *gin.Context) {
+	s.imageDeleteByName(c, c.Param("name"))
+}
+
+func (s *Server) imageDeleteByName(c *gin.Context, name string) {
 	if c.Request.Method != "DELETE" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := c.Param("name")
 	force := c.Query("force") == "1" || c.Query("force") == "true"
 	if _, err := s.WSL.ImageRemove(name, force); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -240,11 +255,14 @@ func (s *Server) imageLoad(c *gin.Context) {
 }
 
 func (s *Server) imageGet(c *gin.Context) {
+	s.imageGetByName(c, c.Param("name"))
+}
+
+func (s *Server) imageGetByName(c *gin.Context, name string) {
 	if c.Request.Method != "GET" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	name := c.Param("name")
 	// Stream to a temp file then send: wslc image save writes the tarball
 	// to --output, so we can't pipe directly without buffering here.
 	tmp, err := os.CreateTemp("", "wslc-save-*.tar")

@@ -465,6 +465,13 @@ func (w *WSLContainer) ImageBuild(contextDir string, opts ...string) (string, er
 	return w.buildCmd(Image, args...)
 }
 
+// ImageBuildStdin builds an image from a tar build context read from r.
+func (w *WSLContainer) ImageBuildStdin(r io.Reader, opts ...string) (string, error) {
+	args := append([]string{"build"}, opts...)
+	args = append(args, "-")
+	return w.buildCmdStdin(r, Image, args...)
+}
+
 func (w *WSLContainer) ImagePrune(opts ...string) (string, error) {
 	args := append([]string{"prune"}, opts...)
 	return w.buildCmd(Image, args...)

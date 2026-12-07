@@ -2,6 +2,7 @@ package storage
 
 import (
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,8 +58,24 @@ func (s *Store) Register(name string) string {
 func (s *Store) Name(id string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	name, ok := s.ids[id]
-	return name, ok
+	if name, ok := s.ids[id]; ok {
+		return name, true
+	}
+	if len(id) >= 4 {
+		var match string
+		for k, name := range s.ids {
+			if strings.HasPrefix(k, id) {
+				if match != "" {
+					return "", false
+				}
+				match = name
+			}
+		}
+		if match != "" {
+			return match, true
+		}
+	}
+	return "", false
 }
 
 func (s *Store) Forget(id string) {
