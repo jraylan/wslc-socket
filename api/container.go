@@ -491,6 +491,11 @@ func (s *Server) containerWait(c *gin.Context) {
 	seen := false
 	seenRunning := false
 
+	done := func(code int) {
+		_ = json.NewEncoder(c.Writer).Encode(gin.H{"StatusCode": code, "Error": nil})
+		c.Writer.Flush()
+	}
+
 	for {
 		out, err := s.WSL.ContainerInspect(name)
 		if err != nil {
@@ -499,8 +504,18 @@ func (s *Server) containerWait(c *gin.Context) {
 				return
 			}
 			// Container disappeared after we saw it (e.g. --rm or removed).
-			c.JSON(http.StatusOK, gin.H{"StatusCode": 0, "Error": nil})
+			done(0)
 			return
+		}
+		if !seen {
+			// Like dockerd, send the headers as soon as the container is known:
+			// the Docker client blocks in ContainerWait until they arrive and
+			// only then starts the container (docker run). Holding them back
+			// until the container exits deadlocks.
+			c.Header("Content-Type", "application/json")
+			c.Writer.WriteHeader(http.StatusOK)
+			c.Writer.WriteHeaderNow()
+			c.Writer.Flush()
 		}
 		seen = true
 
@@ -518,12 +533,12 @@ func (s *Server) containerWait(c *gin.Context) {
 			switch condition {
 			case "not-running":
 				if !running {
-					c.JSON(http.StatusOK, gin.H{"StatusCode": exitCode, "Error": nil})
+					done(exitCode)
 					return
 				}
 			case "next-exit":
 				if !running && (seenRunning || status == "exited" || status == "dead") {
-					c.JSON(http.StatusOK, gin.H{"StatusCode": exitCode, "Error": nil})
+					done(exitCode)
 					return
 				}
 			}
