@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -809,12 +810,47 @@ func (s *Server) containerAttach(c *gin.Context) {
 	// Spawn `wslc container attach NAME` and pipe conn <-> process.
 	var mu sync.Mutex
 	cmd := s.WSL.Command("container", "attach", name)
+	if s.awaitStart(c.Request.Context(), name) {
+		// wslc attaches only to running containers, but docker run attaches
+		// before it starts the container. Follow the logs from the beginning
+		// instead, so a short-lived container loses no output (no stdin).
+		cmd = s.WSL.Command("container", "logs", "--follow", name)
+	}
 	cmd.Stdin = bufrw
 	cmd.Stdout = stdFrameWriter{&mu, conn, 1}
 	cmd.Stderr = stdFrameWriter{&mu, conn, 2}
 	if err := cmd.Run(); err != nil {
 		slog.Debug("attach ended", "container", name, "err", err)
 	}
+}
+
+// awaitStart waits while the container is still in the "created" state and
+// reports whether it had to wait. It gives up after a minute or when the
+// client goes away.
+func (s *Server) awaitStart(ctx context.Context, name string) bool {
+	waited := false
+	deadline := time.Now().Add(time.Minute)
+	for time.Now().Before(deadline) {
+		out, err := s.WSL.ContainerInspect(name)
+		if err != nil {
+			return waited
+		}
+		obj, perr := parseJSON(out)
+		if perr != nil {
+			return waited
+		}
+		state, _ := obj["State"].(map[string]any)
+		if strings.ToLower(str(state["Status"])) != "created" {
+			return waited
+		}
+		waited = true
+		select {
+		case <-ctx.Done():
+			return waited
+		case <-time.After(waitPollInterval):
+		}
+	}
+	return waited
 }
 
 func (s *Server) containerResize(c *gin.Context) {
