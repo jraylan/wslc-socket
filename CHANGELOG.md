@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.1](https://github.com/jraylan/wslc-socket/compare/v1.2.0...v1.2.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* follow logs when attaching to a container that has not started ([a75a25a](https://github.com/jraylan/wslc-socket/commit/a75a25a0594678909dc8ffd65fbbe701579288de))
+* frame attach output as a multiplexed stream ([f0d5546](https://github.com/jraylan/wslc-socket/commit/f0d55464ee6b6d2256babdf32953e5289c8c7709))
+* send container wait headers before the container exits ([bee49f2](https://github.com/jraylan/wslc-socket/commit/bee49f269169157109bbbe07d9811fc7ac6404e7))
+
 ## [1.2.0](https://github.com/jraylan/wslc-socket/compare/v1.1.2...v1.2.0) (2026-12-07)
 
 
