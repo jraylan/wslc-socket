@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -800,13 +801,17 @@ func (s *Server) containerAttach(c *gin.Context) {
 	}
 	defer conn.Close()
 
-	writeHijackHeader(c, bufrw, "application/vnd.docker.raw-stream")
+	// Containers are created without a TTY (create never passes --tty), so
+	// the Docker client demultiplexes the stream; raw bytes make it fail with
+	// "unrecognized stream". Frame stdout and stderr like exec does.
+	writeHijackHeader(c, bufrw, multiplexedStream)
 
 	// Spawn `wslc container attach NAME` and pipe conn <-> process.
+	var mu sync.Mutex
 	cmd := s.WSL.Command("container", "attach", name)
 	cmd.Stdin = bufrw
-	cmd.Stdout = conn
-	cmd.Stderr = conn
+	cmd.Stdout = stdFrameWriter{&mu, conn, 1}
+	cmd.Stderr = stdFrameWriter{&mu, conn, 2}
 	if err := cmd.Run(); err != nil {
 		slog.Debug("attach ended", "container", name, "err", err)
 	}
