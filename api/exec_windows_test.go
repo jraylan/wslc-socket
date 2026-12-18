@@ -3,7 +3,10 @@
 package api
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -15,6 +18,135 @@ import (
 	"github.com/jraylan/wslc-socket/storage"
 	"golang.org/x/sys/windows"
 )
+
+func dialAttachPipe(t *testing.T, s *Server, msgMode bool, query string) (net.Conn, *bufio.Reader, <-chan struct{}) {
+	t.Helper()
+	pipePath := fmt.Sprintf(`\\.\pipe\wslc-attach-test-%v-%d-%d`, msgMode, os.Getpid(), time.Now().UnixNano())
+	ln, err := winio.ListenPipe(pipePath, &winio.PipeConfig{MessageMode: msgMode})
+	if err != nil {
+		t.Fatalf("ListenPipe: %v", err)
+	}
+	handlerDone := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		s.engine.ServeHTTP(w, r)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close(); _ = ln.Close() })
+
+	conn, err := winio.DialPipe(pipePath, nil)
+	if err != nil {
+		t.Fatalf("DialPipe: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "POST /v1.57/containers/web/attach?"+query+" HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"); err != nil {
+		t.Fatalf("write attach request: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(statusLine, "HTTP/1.1 101") {
+		t.Fatalf("status line = %q, err = %v", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read upgrade headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	return conn, br, handlerDone
+}
+
+func TestContainerAttachNamedPipeWithStdin(t *testing.T) {
+	for _, msgMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("MessageMode=%v", msgMode), func(t *testing.T) {
+			s, rec := newTestServer(t, fakewslc.Fake{
+				Routes: map[string]fakewslc.Fake{
+					"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
+					"container attach":  {Delay: 10 * time.Second, SkipStdin: true},
+				},
+			})
+			conn, _, handlerDone := dialAttachPipe(t, s, msgMode, "stdin=1&stdout=1&stream=1")
+
+			deadline := time.Now().Add(2 * time.Second)
+			for len(rec.Calls()) < 2 && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if len(rec.Calls()) < 2 {
+				t.Fatalf("fake attach did not start: calls=%q", rec.Calls())
+			}
+
+			_ = conn.Close()
+			select {
+			case <-handlerDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("containerAttach with stdin=1 did not kill silent child after named pipe closed")
+			}
+		})
+	}
+}
+
+// docker run without -i sends CloseWrite immediately after attach on a
+// message-mode pipe: the stream must stay open while the client stays
+// connected, and still cancel a silent child if the client closes later.
+func TestContainerAttachNamedPipeHalfCloseThenDisconnect(t *testing.T) {
+	t.Run("CloseWrite keeps silent child alive until full close", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
+				"container attach":  {Delay: 10 * time.Second, SkipStdin: true},
+			},
+		})
+		conn, _, handlerDone := dialAttachPipe(t, s, true, "stdout=1&stream=1")
+
+		deadline := time.Now().Add(2 * time.Second)
+		for len(rec.Calls()) < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if len(rec.Calls()) < 2 {
+			t.Fatalf("fake attach did not start: calls=%q", rec.Calls())
+		}
+
+		if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		select {
+		case <-handlerDone:
+			t.Fatal("containerAttach exited after CloseWrite while pipe was still open")
+		case <-time.After(250 * time.Millisecond):
+		}
+
+		_ = conn.Close()
+		select {
+		case <-handlerDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("containerAttach did not kill silent child after closing half-closed pipe")
+		}
+	})
+
+	t.Run("CloseWrite preserves delayed container output", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
+				"container attach":  {Delay: 150 * time.Millisecond, Stdout: "hi-after-halfclose\n", SkipStdin: true},
+			},
+		})
+		conn, br, _ := dialAttachPipe(t, s, true, "stdout=1&stream=1")
+		if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		body, err := io.ReadAll(br)
+		if err != nil {
+			t.Fatalf("read after CloseWrite: %v", err)
+		}
+		if o, _ := readFrames(t, body); o != "hi-after-halfclose\n" {
+			t.Errorf("stdout = %q, want hi-after-halfclose\\n", o)
+		}
+	})
+}
 
 // Message-mode named pipes deliver a zero-byte EOF message on CloseWrite so
 // clients using Windows ReadFile directly (such as docker-java's NamedPipeSocket)

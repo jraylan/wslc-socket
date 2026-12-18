@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -820,6 +821,85 @@ func TestContainerWait(t *testing.T) {
 		w := do(s, http.MethodPost, "/v1.57/containers/missing/wait", "")
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("wait missing = %d, want 404", w.Code)
+		}
+	})
+
+	t.Run("preserves non-zero exit code when --rm removes container", func(t *testing.T) {
+		created := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+		events := strings.Join([]string{
+			fmt.Sprintf(`{"Type":"container","Action":"die","timeNano":%d,"Actor":{"ID":"other-id","Attributes":{"name":"web-2","exitCode":"0"}}}`, created.Add(time.Millisecond).UnixNano()),
+			fmt.Sprintf(`{"Type":"container","Action":"die","timeNano":%d,"Actor":{"ID":"cid-42","Attributes":{"name":"web","exitCode":"42"}}}`, created.Add(2*time.Millisecond).UnixNano()),
+			fmt.Sprintf(`{"Type":"container","Action":"destroy","timeNano":%d,"Actor":{"ID":"cid-42","Attributes":{"name":"web"}}}`, created.Add(3*time.Millisecond).UnixNano()),
+		}, "\n") + "\n"
+		for _, cond := range []string{"removed", "next-exit"} {
+			s, _ := newTestServer(t, fakewslc.Fake{
+				Routes: map[string]fakewslc.Fake{
+					"container inspect": {Stdout: fmt.Sprintf(`[{"Id":"cid-42","Name":"/web","Created":%q,"State":{"Running":false,"Status":"created","ExitCode":0}}]`, created.Format(time.RFC3339Nano))},
+					"events":            {Stdout: events},
+				},
+			})
+			w := do(s, http.MethodPost, "/v1.57/containers/web/wait?condition="+cond, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("condition=%s: status = %d: %s", cond, w.Code, w.Body)
+			}
+			got := decode[map[string]any](t, w)
+			if got["StatusCode"] != float64(42) {
+				t.Errorf("condition=%s: StatusCode = %v, want 42", cond, got["StatusCode"])
+			}
+		}
+	})
+
+	t.Run("ignores historical exit from same name or earlier in same second", func(t *testing.T) {
+		started := time.Date(2026, 12, 18, 12, 0, 0, 900_000_000, time.UTC)
+		oldSameName := fmt.Sprintf(`{"Type":"container","Action":"die","time":%d,"timeNano":%d,"Actor":{"ID":"old-id","Attributes":{"name":"web","exitCode":"7"}}}`,
+			started.Unix(), started.Add(-800*time.Millisecond).UnixNano())
+		oldSameID := fmt.Sprintf(`{"Type":"container","Action":"die","time":%d,"timeNano":%d,"Actor":{"ID":"new-id","Attributes":{"name":"web","exitCode":"9"}}}`,
+			started.Unix(), started.Add(-200*time.Millisecond).UnixNano())
+		currentDie := fmt.Sprintf(`{"Type":"container","Action":"die","time":%d,"timeNano":%d,"Actor":{"ID":"new-id","Attributes":{"name":"web","exitCode":"0"}}}`,
+			started.Unix(), started.Add(50*time.Millisecond).UnixNano())
+
+		s, rec := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"container inspect": {Stdout: fmt.Sprintf(`[{"Id":"new-id","Name":"/web","State":{"Running":true,"Status":"running","StartedAt":%q,"ExitCode":0}}]`, started.Format(time.RFC3339Nano))},
+				"events":            {Stdout: strings.Join([]string{oldSameName, oldSameID, currentDie}, "\n") + "\n"},
+			},
+		})
+		w := do(s, http.MethodPost, "/v1.57/containers/web/wait", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("wait = %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		if got["StatusCode"] != float64(0) || got["Error"] != nil {
+			t.Errorf("wait = %v, want StatusCode 0 and nil Error", got)
+		}
+		if calls := rec.Calls(); len(calls) < 2 || !slices.Contains(calls[1], "container=new-id") {
+			t.Errorf("events calls = %q, want --filter container=new-id", calls)
+		}
+	})
+
+	t.Run("reports error when event stream fails or ends without terminal event", func(t *testing.T) {
+		for name, evFake := range map[string]fakewslc.Fake{
+			"events exit 1": {ExitCode: 1},
+			"events stderr": {Stderr: "WSLC_E_EVENTS_LOST\n", ExitCode: 1},
+			"eof no exit":   {Stdout: `{"Type":"container","Action":"start","Actor":{"ID":"cid-1","Attributes":{"name":"web"}}}` + "\n"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s, _ := newTestServer(t, fakewslc.Fake{
+					Routes: map[string]fakewslc.Fake{
+						"container inspect": {Stdout: `[{"Id":"cid-1","Name":"/web","State":{"Running":true,"Status":"running","ExitCode":0}}]`},
+						"events":            evFake,
+					},
+				})
+				w := do(s, http.MethodPost, "/v1.57/containers/web/wait", "")
+				if w.Code != http.StatusOK {
+					t.Fatalf("wait = %d: %s", w.Code, w.Body)
+				}
+				got := decode[map[string]any](t, w)
+				errObj, _ := got["Error"].(map[string]any)
+				if str(errObj["Message"]) == "" {
+					t.Fatalf("wait = %v, want non-empty Error.Message", got)
+				}
+			})
 		}
 	})
 }

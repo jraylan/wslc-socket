@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"runtime"
@@ -469,6 +472,22 @@ func (s *Server) containerUnpause(c *gin.Context) {
 
 var waitPollInterval = 200 * time.Millisecond
 
+func matchesContainerEvent(actorID, actorName, containerID, containerName string) bool {
+	if containerID != "" {
+		return actorID == containerID
+	}
+	return actorName == containerName || actorID == containerName
+}
+
+func eventSince(state, obj map[string]any) time.Time {
+	for _, raw := range []string{str(state["StartedAt"]), str(obj["Created"])} {
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil && t.Year() > 1 {
+			return t
+		}
+	}
+	return time.Now().Add(-time.Second)
+}
+
 func (s *Server) containerWait(c *gin.Context) {
 	writeDefaultHeader(c.Header)
 	if c.Request.Method != "POST" {
@@ -487,71 +506,156 @@ func (s *Server) containerWait(c *gin.Context) {
 	}
 
 	name := s.lookupContainerName(c.Param("id"))
-	ctx := c.Request.Context()
-	seen := false
-	seenRunning := false
+	out, err := s.WSL.ContainerInspect(name)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+		return
+	}
+
+	obj, _ := parseJSON(out)
+	state, _ := obj["State"].(map[string]any)
+	running, _ := state["Running"].(bool)
+	status := strings.ToLower(str(state["Status"]))
+	exitCode := 0
+	if v, ok := state["ExitCode"].(float64); ok {
+		exitCode = int(v)
+	}
+	containerID := str(obj["Id"])
+	containerName := strings.TrimPrefix(str(obj["Name"]), "/")
+	if containerName == "" {
+		containerName = name
+	}
 
 	done := func(code int) {
 		_ = json.NewEncoder(c.Writer).Encode(gin.H{"StatusCode": code, "Error": nil})
 		c.Writer.Flush()
 	}
+	sendHeaders := func() {
+		// Like dockerd, send the headers as soon as the container is known:
+		// the Docker client blocks in ContainerWait until they arrive and
+		// only then starts the container (docker run).
+		c.Header("Content-Type", "application/json")
+		c.Writer.WriteHeader(http.StatusOK)
+		c.Writer.WriteHeaderNow()
+		c.Writer.Flush()
+	}
 
-	for {
-		out, err := s.WSL.ContainerInspect(name)
-		if err != nil {
-			if !seen {
-				c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
-				return
-			}
-			// Container disappeared after we saw it (e.g. --rm or removed).
-			done(0)
-			return
-		}
-		if !seen {
-			// Like dockerd, send the headers as soon as the container is known:
-			// the Docker client blocks in ContainerWait until they arrive and
-			// only then starts the container (docker run). Holding them back
-			// until the container exits deadlocks.
-			c.Header("Content-Type", "application/json")
-			c.Writer.WriteHeader(http.StatusOK)
-			c.Writer.WriteHeaderNow()
-			c.Writer.Flush()
-		}
-		seen = true
+	if (condition == "not-running" && !running) ||
+		(condition == "next-exit" && !running && (status == "exited" || status == "dead")) {
+		sendHeaders()
+		done(exitCode)
+		return
+	}
 
-		if obj, perr := parseJSON(out); perr == nil {
-			state, _ := obj["State"].(map[string]any)
-			running, _ := state["Running"].(bool)
-			status := strings.ToLower(str(state["Status"]))
-			if running {
-				seenRunning = true
-			}
-			exitCode := 0
-			if v, ok := state["ExitCode"].(float64); ok {
-				exitCode = int(v)
-			}
-			switch condition {
-			case "not-running":
-				if !running {
-					done(exitCode)
-					return
-				}
-			case "next-exit":
-				if !running && (seenRunning || status == "exited" || status == "dead") {
-					done(exitCode)
-					return
-				}
-			}
-		}
+	// Subscribe to native container events before flushing headers so an
+	// auto-removed (--rm) container's die event (carrying exitCode) is never
+	// lost between inspect polls.
+	code, hasCode, _, started, errMsg := s.waitContainerEvents(
+		c.Request.Context(), containerID, containerName, eventSince(state, obj), condition == "removed", sendHeaders,
+	)
+	if !started {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": errMsg})
+		return
+	}
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	if errMsg != "" {
+		_ = json.NewEncoder(c.Writer).Encode(gin.H{"StatusCode": 0, "Error": gin.H{"Message": errMsg}})
+		c.Writer.Flush()
+		return
+	}
+	if hasCode {
+		exitCode = code
+	}
+	done(exitCode)
+}
 
-		timer := time.NewTimer(waitPollInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+// waitContainerEvents streams native container events from since until die
+// (when waitRemoved is false) or destroy (when waitRemoved is true).
+func (s *Server) waitContainerEvents(ctx context.Context, containerID, containerName string, since time.Time, waitRemoved bool, onReady func()) (exitCode int, hasCode, destroyed, started bool, errMsg string) {
+	eventTarget := containerName
+	if containerID != "" {
+		eventTarget = containerID
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := s.WSL.CommandContext(waitCtx, "events", "--format", "json",
+		"--since", strconv.FormatInt(since.Unix(), 10),
+		"--filter", "type=container",
+		"--filter", "container="+eventTarget)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, false, false, false, err.Error()
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, false, false, false, err.Error()
+	}
+	waited := false
+	defer func() {
+		cancel()
+		if !waited {
+			_ = cmd.Wait()
+		}
+	}()
+	started = true
+	if onReady != nil {
+		onReady()
+	}
+
+	sinceNano := since.UnixNano()
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		var evt struct {
+			Action   string `json:"Action"`
+			TimeNano int64  `json:"timeNano"`
+			Actor    struct {
+				ID         string            `json:"ID"`
+				Attributes map[string]string `json:"Attributes"`
+			} `json:"Actor"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &evt) != nil {
+			continue
+		}
+		if !matchesContainerEvent(evt.Actor.ID, evt.Actor.Attributes["name"], containerID, containerName) {
+			continue
+		}
+		if evt.TimeNano < sinceNano {
+			continue
+		}
+		switch evt.Action {
+		case "die":
+			if code, perr := strconv.Atoi(evt.Actor.Attributes["exitCode"]); perr == nil {
+				exitCode, hasCode = code, true
+			}
+			if !waitRemoved {
+				return exitCode, hasCode, false, true, ""
+			}
+		case "destroy":
+			return exitCode, hasCode, true, true, ""
 		}
 	}
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+	waited = true
+	if ctx.Err() != nil {
+		return exitCode, hasCode, false, true, ""
+	}
+	msg := "event stream ended before container exited"
+	if detail := strings.TrimSpace(errBuf.String()); detail != "" {
+		msg = detail
+	} else if scanErr != nil {
+		msg = scanErr.Error()
+	} else if waitErr != nil {
+		msg = waitErr.Error()
+	}
+	return exitCode, hasCode, false, true, msg
 }
 
 func (s *Server) containerRename(c *gin.Context) {
@@ -819,28 +923,76 @@ func (s *Server) containerAttach(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	defer conn.Close()
+	var mu sync.Mutex
+	connClosed := false
+	defer func() {
+		mu.Lock()
+		connClosed = true
+		_ = conn.Close()
+		mu.Unlock()
+	}()
 
 	// Containers are created without a TTY (create never passes --tty), so
 	// the Docker client demultiplexes the stream; raw bytes make it fail with
 	// "unrecognized stream". Frame stdout and stderr like exec does.
 	writeHijackHeader(c, bufrw, multiplexedStream)
 
+	wantStdin := isTruthy(c.Query("stdin"))
+	wantStdout, wantStderr := isTruthy(c.Query("stdout")), isTruthy(c.Query("stderr"))
+
+	attachCtx, cancelAttach := context.WithCancel(context.Background())
+	defer cancelAttach()
+
 	// Spawn `wslc container attach NAME` and pipe conn <-> process.
-	var mu sync.Mutex
-	cmd := s.WSL.Command("container", "attach", name)
-	if s.awaitStart(c.Request.Context(), name) {
+	waited := s.awaitStart(attachCtx, name)
+	cmd := s.WSL.CommandContext(attachCtx, "container", "attach", name)
+	if waited {
 		// wslc attaches only to running containers, but docker run attaches
 		// before it starts the container. Follow the logs from the beginning
 		// instead, so a short-lived container loses no output (no stdin).
-		cmd = s.WSL.Command("container", "logs", "--follow", name)
+		cmd = s.WSL.CommandContext(attachCtx, "container", "logs", "--follow", name)
 	}
-	cmd.Stdin = bufrw
-	cmd.Stdout = stdFrameWriter{mu: &mu, w: conn, stream: 1}
-	cmd.Stderr = stdFrameWriter{mu: &mu, w: conn, stream: 2}
-	if err := cmd.Run(); err != nil {
+	if wantStdout {
+		cmd.Stdout = stdFrameWriter{mu: &mu, w: conn, stream: 1}
+	}
+	if wantStderr {
+		cmd.Stderr = stdFrameWriter{mu: &mu, w: conn, stream: 2}
+	}
+
+	// Feed stdin from our own goroutine instead of cmd.Stdin: exec.Cmd waits
+	// for its stdin copier, so a client that never closes its write side
+	// (such as `docker run --rm`) would hang after the process exits.
+	// On a broken connection or a Windows named pipe disconnect after EOF,
+	// cancel the child so silent containers do not leak wslc processes.
+	var stdinPipe io.WriteCloser
+	if !waited && wantStdin {
+		if p, err := cmd.StdinPipe(); err == nil {
+			stdinPipe = p
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		slog.Debug("attach start failed", "container", name, "err", err)
+		return
+	}
+	go func() {
+		dst := io.Discard
+		if stdinPipe != nil {
+			dst = stdinPipe
+		}
+		_, copyErr := io.Copy(dst, bufrw)
+		if stdinPipe != nil {
+			_ = stdinPipe.Close()
+		}
+		if copyErr != nil {
+			cancelAttach()
+			return
+		}
+		watchPipeDisconnect(attachCtx, conn, &mu, &connClosed, cancelAttach)
+	}()
+	if err := cmd.Wait(); err != nil && attachCtx.Err() == nil {
 		slog.Debug("attach ended", "container", name, "err", err)
 	}
+	closeWrite(conn)
 }
 
 // awaitStart waits while the container is still in the "created" state and
