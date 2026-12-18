@@ -392,12 +392,12 @@ func (s *Server) containersCreate(c *gin.Context) {
 	}
 	name := c.Query("name")
 	if name == "" {
-		name = "wslc-" + common.Sha256Hex(time.Now().String())[:12]
+		name = randomContainerName()
 	}
 	opts, cmdArgs := buildCreateArgs(&req)
 	out, err := s.WSL.ContainerCreate(name, req.Image, cmdArgs, opts...)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	// Try to extract the real name from wslc output; fall back to the requested one.
@@ -476,7 +476,7 @@ func (s *Server) containerStart(c *gin.Context) {
 	}
 	name := s.lookupContainerName(c.Param("id"))
 	if _, err := s.WSL.ContainerStart(name); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -493,7 +493,7 @@ func (s *Server) containerStop(c *gin.Context) {
 		opts = append(opts, "--time", t)
 	}
 	if _, err := s.WSL.ContainerStop(name, opts...); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -506,7 +506,7 @@ func (s *Server) containerRestart(c *gin.Context) {
 	}
 	name := s.lookupContainerName(c.Param("id"))
 	if _, err := s.WSL.ContainerRestart(name); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -520,7 +520,7 @@ func (s *Server) containerKill(c *gin.Context) {
 	name := s.lookupContainerName(c.Param("id"))
 	signal := c.Query("signal")
 	if _, err := s.WSL.ContainerKill(name, signal); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -1059,7 +1059,7 @@ func (s *Server) containerDelete(c *gin.Context) {
 	name := s.lookupContainerName(id)
 	force := c.Query("force") == "1" || c.Query("force") == "true"
 	if _, err := s.WSL.ContainerRemove(name, force); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	s.Store.Forget(id)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -286,6 +287,68 @@ func TestContainersCreateUsesNameFromJSONOutput(t *testing.T) {
 	w := do(s, http.MethodPost, "/v1.57/containers/create?name=asked", `{"Image":"alpine"}`)
 	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("real-name") {
 		t.Errorf("Id = %v, want hash of the name wslc reported", got)
+	}
+}
+
+func TestContainersCreateAnonymousUniqueAndErrors(t *testing.T) {
+	t.Run("parallel anonymous names are unique", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{})
+		const n = 16
+		var wg sync.WaitGroup
+		wg.Add(n)
+		for range n {
+			go func() {
+				defer wg.Done()
+				if w := do(s, http.MethodPost, "/v1.57/containers/create", `{"Image":"alpine"}`); w.Code != http.StatusCreated {
+					t.Errorf("status = %d: %s", w.Code, w.Body)
+				}
+			}()
+		}
+		wg.Wait()
+		seen := map[string]bool{}
+		for _, call := range rec.Calls() {
+			idx := slices.Index(call, "--name")
+			if idx < 0 || idx+1 >= len(call) {
+				t.Fatalf("missing --name in %q", call)
+			}
+			name := call[idx+1]
+			if !strings.HasPrefix(name, "wslc-") || seen[name] {
+				t.Errorf("duplicate or malformed anonymous name %q", name)
+			}
+			seen[name] = true
+		}
+		if len(seen) != n {
+			t.Errorf("unique names = %d, want %d", len(seen), n)
+		}
+	})
+
+	t.Run("maps conflict and missing image status codes", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stderr: "Fehlercode: ERROR_ALREADY_EXISTS", ExitCode: 1})
+		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=dup", `{"Image":"alpine"}`); w.Code != http.StatusConflict {
+			t.Errorf("conflict status = %d, want 409", w.Code)
+		}
+		s2, _ := newTestServer(t, fakewslc.Fake{Stderr: "Fehlercode: WSLC_E_IMAGE_NOT_FOUND", ExitCode: 1})
+		if w := do(s2, http.MethodPost, "/v1.57/containers/create?name=x", `{"Image":"missing"}`); w.Code != http.StatusNotFound {
+			t.Errorf("missing image status = %d, want 404", w.Code)
+		}
+	})
+}
+
+func TestImageDeleteStatusCodes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stderr string
+		want   int
+	}{
+		"not found": {"Fehlercode: WSLC_E_IMAGE_NOT_FOUND", http.StatusNotFound},
+		"in use":    {"Fehlercode: ERROR_SHARING_VIOLATION", http.StatusConflict},
+		"other":     {"Fehlercode: E_FAIL", http.StatusInternalServerError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newTestServer(t, fakewslc.Fake{Stderr: tc.stderr, ExitCode: 1})
+			if w := do(s, http.MethodDelete, "/v1.57/images/app:1", ""); w.Code != tc.want {
+				t.Errorf("DELETE /images/app:1 = %d, want %d", w.Code, tc.want)
+			}
+		})
 	}
 }
 
