@@ -871,3 +871,168 @@ func TestContainerLogsStreamsStdoutAndStderr(t *testing.T) {
 		}
 	})
 }
+
+func TestImagesCreateDigestAndTag(t *testing.T) {
+	const digest = "sha256:15306c4d74667b1bc983f3683fd35331b2eceb1325c860df6905b568b3a0ebbb"
+	cases := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{
+			name:  "tagged image",
+			query: "?fromImage=nginx&tag=alpine",
+			want:  "nginx:alpine",
+		},
+		{
+			name:  "digest in tag query parameter",
+			query: "?fromImage=nginx&tag=" + url.QueryEscape(digest),
+			want:  "nginx@" + digest,
+		},
+		{
+			name:  "registry with port and digest in tag",
+			query: "?fromImage=" + url.QueryEscape("registry.example.com:5000/org/app") + "&tag=" + url.QueryEscape(digest),
+			want:  "registry.example.com:5000/org/app@" + digest,
+		},
+		{
+			name:  "digest already in fromImage",
+			query: "?fromImage=" + url.QueryEscape("nginx@"+digest),
+			want:  "nginx@" + digest,
+		},
+		{
+			name:  "digest in both fromImage and tag not duplicated",
+			query: "?fromImage=" + url.QueryEscape("nginx@"+digest) + "&tag=" + url.QueryEscape(digest),
+			want:  "nginx@" + digest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec := newTestServer(t, fakewslc.Fake{Stdout: "Status: Downloaded newer image\n"})
+			w := do(s, http.MethodPost, "/v1.57/images/create"+tc.query, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("POST /images/create = %d: %s", w.Code, w.Body)
+			}
+			wantArgs := []string{"image", "pull", tc.want}
+			if got := rec.Last(); !slices.Equal(got, wantArgs) {
+				t.Errorf("wslc args = %q, want %q", got, wantArgs)
+			}
+		})
+	}
+
+	t.Run("immediate pull error returns 404 before streaming", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stderr: "Fehlercode: WSLC_E_IMAGE_NOT_FOUND", ExitCode: 1})
+		w := do(s, http.MethodPost, "/v1.57/images/create?fromImage=nginx&tag="+url.QueryEscape(digest), "")
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404: %s", w.Code, w.Body)
+		}
+		if !strings.Contains(w.Body.String(), "WSLC_E_IMAGE_NOT_FOUND") {
+			t.Errorf("body = %s, want WSLC_E_IMAGE_NOT_FOUND", w.Body.String())
+		}
+	})
+
+	t.Run("mid-stream pull error includes errorDetail and non-null status", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: "Pulling from library/nginx\n", Stderr: "manifest unknown", ExitCode: 1})
+		w := do(s, http.MethodPost, "/v1.57/images/create?fromImage=nginx&tag="+url.QueryEscape(digest), "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+		lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		var last map[string]any
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+			t.Fatalf("decode %q: %v", lines[len(lines)-1], err)
+		}
+		if _, ok := last["status"].(string); !ok {
+			t.Errorf("last event status = %#v, want non-null string", last["status"])
+		}
+		if !strings.Contains(w.Body.String(), `"errorDetail"`) || !strings.Contains(w.Body.String(), "manifest unknown") {
+			t.Errorf("body = %s, want errorDetail with manifest unknown", w.Body.String())
+		}
+	})
+
+	t.Run("emits final Download complete status regardless of trailing wslc output", func(t *testing.T) {
+		stdout := "Digest: " + digest + "\nStatus: Downloaded newer image for nginx@" + digest + "\ndocker.io/library/nginx@" + digest + "\n"
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: stdout})
+		w := do(s, http.MethodPost, "/v1.57/images/create?fromImage=nginx&tag="+url.QueryEscape(digest), "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+		lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		var last map[string]any
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+			t.Fatalf("decode last line %q: %v", lines[len(lines)-1], err)
+		}
+		if got, _ := last["status"].(string); got != "Download complete" {
+			t.Errorf("last status = %q, want Download complete", got)
+		}
+	})
+}
+
+func TestImagePushStreamsNDJSONAndTag(t *testing.T) {
+	t.Run("streams NDJSON with tag query param", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{
+			Stdout: "The push refers to repository [127.0.0.1:5000/org/app]\n1.0: digest: sha256:abc size: 123\n",
+		})
+		w := do(s, http.MethodPost, "/v1.57/images/127.0.0.1:5000/org/app/push?tag=1.0", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", w.Code, w.Body)
+		}
+		want := []string{"image", "push", "127.0.0.1:5000/org/app:1.0"}
+		if got := rec.Last(); !slices.Equal(got, want) {
+			t.Errorf("wslc args = %q, want %q", got, want)
+		}
+		lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("lines = %q, want 2 NDJSON lines", w.Body.String())
+		}
+		for _, line := range lines {
+			var ev map[string]any
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("not valid JSON %q: %v", line, err)
+			}
+			if str(ev["status"]) == "" {
+				t.Errorf("missing status in %v", ev)
+			}
+		}
+	})
+
+	t.Run("mid-stream push error emits JSON errorDetail and non-null status", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{
+			Stdout:   "The push refers to repository [127.0.0.1:5000/org/app]\n",
+			Stderr:   "connection refused",
+			ExitCode: 1,
+		})
+		w := do(s, http.MethodPost, "/v1.57/images/127.0.0.1:5000/org/app/push?tag=1.0", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", w.Code, w.Body)
+		}
+		lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		var last map[string]any
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+			t.Fatalf("decode %q: %v", lines[len(lines)-1], err)
+		}
+		if _, hasStatus := last["status"].(string); !hasStatus || !strings.Contains(str(last["error"]), "connection refused") {
+			t.Errorf("last event = %v, want string status and error", last)
+		}
+		if ed, _ := last["errorDetail"].(map[string]any); !strings.Contains(str(ed["message"]), "connection refused") {
+			t.Errorf("errorDetail = %v", last["errorDetail"])
+		}
+	})
+
+	t.Run("immediate stderr error maps WSLC error codes", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			stderr string
+			want   int
+		}{
+			"not found": {"Fehlercode: WSLC_E_IMAGE_NOT_FOUND", http.StatusNotFound},
+			"conflict":  {"Fehlercode: ERROR_SHARING_VIOLATION", http.StatusConflict},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s, _ := newTestServer(t, fakewslc.Fake{Stderr: tc.stderr, ExitCode: 1})
+				if w := do(s, http.MethodPost, "/v1.57/images/create?fromImage=nope&tag=1", ""); w.Code != tc.want {
+					t.Errorf("status = %d, want %d: %s", w.Code, tc.want, w.Body)
+				}
+			})
+		}
+	})
+}

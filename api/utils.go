@@ -43,6 +43,22 @@ func writeJSONEvent(w io.Writer, flusher http.Flusher, payload gin.H) {
 	}
 }
 
+// wslcErrorStatus maps WSLC's language-independent Win32/WSLC error codes
+// to the corresponding Docker Engine HTTP status code.
+func wslcErrorStatus(msg string) int {
+	switch {
+	case strings.Contains(msg, "WSLC_E_IMAGE_NOT_FOUND"),
+		strings.Contains(msg, "WSLC_E_CONTAINER_NOT_FOUND"),
+		strings.Contains(msg, "ERROR_PATH_NOT_FOUND"):
+		return http.StatusNotFound
+	case strings.Contains(msg, "ERROR_ALREADY_EXISTS"),
+		strings.Contains(msg, "ERROR_SHARING_VIOLATION"):
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
 // dockerStdioFrame wraps payload with the Docker stream multiplex header:
 //
 //	[1B stream type][3B zero][4B big-endian length][payload]

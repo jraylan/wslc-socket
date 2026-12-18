@@ -411,13 +411,6 @@ func (w *WSLContainer) ImagePull(name string, opts ...string) (string, error) {
 	return w.buildCmd(Image, args...)
 }
 
-// ImagePush pushes an image to a registry; opts may carry --all-tags, --quiet.
-func (w *WSLContainer) ImagePush(name string, opts ...string) (string, error) {
-	args := append([]string{"push"}, opts...)
-	args = append(args, name)
-	return w.buildCmd(Image, args...)
-}
-
 // ImageTag tags a source image as a new reference.
 func (w *WSLContainer) ImageTag(src, dst string) (string, error) {
 	return w.buildCmd(Image, "tag", src, dst)
