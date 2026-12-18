@@ -272,6 +272,159 @@ func TestContainersCreateRegistersRequestedName(t *testing.T) {
 	}
 }
 
+func TestContainerInspectNormalizesDefaults(t *testing.T) {
+	realID := strings.Repeat("a", 64)
+	raw := `[{"Id":"` + realID + `","Name":"/app","State":{"Status":"running","Running":true,"ExitCode":0},"HostConfig":{"Memory":1073741824},"Mounts":[{"Type":"tmpfs","Destination":"/tmp","ReadWrite":true},{"Type":"volume","Destination":"/run/cfg","ReadWrite":false}]}]`
+	s, _ := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container create":  {Stdout: realID + "\n"},
+			"container start":   {},
+			"events":            {Delay: 10 * time.Second},
+			"container ls":      {Stdout: `{"ID":"` + realID[:12] + `","Names":"app","State":"running"}` + "\n"},
+			"container inspect": {Stdout: raw},
+		},
+	})
+	cw := do(s, http.MethodPost, "/v1.57/containers/create?name=app",
+		`{"Image":"alpine","HostConfig":{"AutoRemove":true,"PublishAllPorts":true,"Tmpfs":{"/tmp":"rw,mode=1777"}}}`)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", cw.Code, cw.Body)
+	}
+	createID := decode[map[string]any](t, cw)["Id"].(string)
+	// Successful start must retain AutoRemove/PublishAllPorts/Tmpfs for inspect while running.
+	if sw := do(s, http.MethodPost, "/v1.57/containers/app/start", ""); sw.Code != http.StatusNoContent {
+		t.Fatalf("start = %d: %s", sw.Code, sw.Body)
+	}
+	psList := decode[[]map[string]any](t, do(s, http.MethodGet, "/v1.57/containers/json?all=1", ""))
+	psID := psList[0]["Id"].(string)
+	if createID != psID {
+		t.Fatalf("createID %s != psID %s, want identical synthetic ID", createID, psID)
+	}
+
+	for label, ref := range map[string]string{"name": "app", "createID": createID, "psID": psID[:12]} {
+		t.Run("by_"+label, func(t *testing.T) {
+			w := do(s, http.MethodGet, "/v1.57/containers/"+ref+"/json", "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body)
+			}
+			got := decode[map[string]any](t, w)
+			if got["Id"] != createID {
+				t.Errorf("inspect Id = %#v, want %s", got["Id"], createID)
+			}
+			if got["RestartCount"] != float64(0) {
+				t.Errorf("RestartCount = %#v, want 0", got["RestartCount"])
+			}
+			state := got["State"].(map[string]any)
+			for k, want := range map[string]any{
+				"Running": true, "Paused": false, "Restarting": false,
+				"OOMKilled": false, "Dead": false, "Pid": float64(0), "ExitCode": float64(0), "Error": "",
+			} {
+				if state[k] != want {
+					t.Errorf("State.%s = %#v, want %#v", k, state[k], want)
+				}
+			}
+			hc := got["HostConfig"].(map[string]any)
+			for k, want := range map[string]any{
+				"ReadonlyRootfs": false, "Memory": float64(1073741824), "MemorySwap": float64(0),
+				"PidMode": "", "Privileged": false, "AutoRemove": true, "PublishAllPorts": true,
+			} {
+				if hc[k] != want {
+					t.Errorf("HostConfig.%s = %#v, want %#v", k, hc[k], want)
+				}
+			}
+			if tmpfs, _ := hc["Tmpfs"].(map[string]any); tmpfs["/tmp"] != "rw,mode=1777" {
+				t.Errorf("HostConfig.Tmpfs = %#v", hc["Tmpfs"])
+			}
+			mounts := got["Mounts"].([]any)
+			if len(mounts) != 1 {
+				t.Fatalf("Mounts = %#v, want --tmpfs filtered out and volume kept", mounts)
+			}
+			if mount := mounts[0].(map[string]any); mount["Destination"] != "/run/cfg" || mount["RW"] != false {
+				t.Errorf("Mounts[0] = %#v, want /run/cfg RW=false", mount)
+			}
+		})
+	}
+}
+
+func TestContainerMetaLifecycleAndNameReuse(t *testing.T) {
+	t.Run("create with --rm, prune, recreate without --rm, failed start does not delete", func(t *testing.T) {
+		id1 := strings.Repeat("1", 64)
+		id2 := strings.Repeat("2", 64)
+		s, _ := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"container create": {Stdout: id1 + "\n"},
+				"container prune":  {Stdout: "Deleted Containers:\n" + id1 + "\n\nTotal reclaimed space: 0B\n"},
+				"container start":  {Stderr: "no such file", ExitCode: 1},
+			},
+		})
+		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=job", `{"Image":"alpine","HostConfig":{"AutoRemove":true}}`); w.Code != http.StatusCreated {
+			t.Fatalf("create1 = %d", w.Code)
+		}
+		if w := do(s, http.MethodPost, "/v1.57/containers/prune", ""); w.Code != http.StatusOK {
+			t.Fatalf("prune = %d", w.Code)
+		}
+
+		// Reuse the same name without --rm: create must overwrite stale metadata.
+		s2, rec2 := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"container create": {Stdout: id2 + "\n"},
+				"container start":  {Stderr: "no such file", ExitCode: 1},
+			},
+		})
+		s.WSL = s2.WSL
+		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=job", `{"Image":"alpine"}`); w.Code != http.StatusCreated {
+			t.Fatalf("create2 = %d", w.Code)
+		}
+		if w := do(s, http.MethodPost, "/v1.57/containers/job/start", ""); w.Code != http.StatusInternalServerError {
+			t.Fatalf("start = %d, want 500", w.Code)
+		}
+		for _, call := range rec2.Calls() {
+			if len(call) >= 2 && call[0] == "container" && call[1] == "rm" {
+				t.Errorf("unexpected rm of non-AutoRemove container: %q", call)
+			}
+		}
+	})
+
+	t.Run("destroy and delete clear meta; name reuse clears old tmpfs and flags", func(t *testing.T) {
+		id1 := strings.Repeat("3", 64)
+		evts := `{"Action":"destroy","timeNano":2000000000,"Actor":{"ID":"` + id1 + `","Attributes":{"name":"job"}}}` + "\n"
+		s, _ := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"container create":  {Stdout: id1 + "\n"},
+				"container inspect": {Stdout: `[{"Id":"` + id1 + `","Name":"/job","Created":"1970-01-01T00:00:01Z","State":{"Running":true,"Status":"running"},"HostConfig":{},"Mounts":[{"Type":"tmpfs","Destination":"/tmp","ReadWrite":true}]}]`},
+				"events":            {Stdout: evts},
+				"container rm":      {},
+			},
+		})
+		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=job",
+			`{"Image":"alpine","HostConfig":{"AutoRemove":true,"PublishAllPorts":true,"Tmpfs":{"/tmp":"rw"}}}`); w.Code != http.StatusCreated {
+			t.Fatalf("create = %d", w.Code)
+		}
+		if w := do(s, http.MethodPost, "/v1.57/containers/job/wait?condition=removed", ""); w.Code != http.StatusOK {
+			t.Fatalf("wait = %d: %s", w.Code, w.Body)
+		}
+		if len(s.meta) != 0 {
+			t.Fatalf("meta after wait destroy = %v, want empty", s.meta)
+		}
+
+		// Recreate same name with no options (without waiting for cleanup): old flags/tmpfs must vanish.
+		s.setContainerMeta("job", &hostConfig{AutoRemove: true, PublishAllPorts: true, Tmpfs: map[string]string{"/tmp": "rw"}})
+		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=job", `{"Image":"alpine"}`); w.Code != http.StatusCreated {
+			t.Fatalf("recreate = %d", w.Code)
+		}
+		got := decode[map[string]any](t, do(s, http.MethodGet, "/v1.57/containers/job/json", ""))
+		hc := got["HostConfig"].(map[string]any)
+		if hc["AutoRemove"] != false || hc["PublishAllPorts"] != false || hc["Tmpfs"] != nil {
+			t.Errorf("stale HostConfig leaked after recreate: %#v", hc)
+		}
+		if w := do(s, http.MethodDelete, "/v1.57/containers/job", ""); w.Code != http.StatusNoContent {
+			t.Fatalf("delete = %d", w.Code)
+		}
+		if len(s.meta) != 0 {
+			t.Fatalf("meta after delete = %v, want empty", s.meta)
+		}
+	})
+}
+
 func TestContainersCreateValidation(t *testing.T) {
 	s, rec := newTestServer(t, fakewslc.Fake{})
 	if w := do(s, http.MethodPost, "/v1.57/containers/create", `{`); w.Code != http.StatusBadRequest {

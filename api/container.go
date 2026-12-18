@@ -107,10 +107,13 @@ type hostConfig struct {
 	Binds           []string                 `json:"Binds,omitempty"`
 	ContainerIDFile string                   `json:"ContainerIDFile,omitempty"`
 	Memory          int64                    `json:"Memory,omitempty"`
+	MemorySwap      int64                    `json:"MemorySwap,omitempty"`
 	NanoCpus        int64                    `json:"NanoCpus,omitempty"`
 	NetworkMode     string                   `json:"NetworkMode,omitempty"`
+	PidMode         string                   `json:"PidMode,omitempty"`
 	PortBindings    map[string][]portBinding `json:"PortBindings,omitempty"`
 	PublishAllPorts bool                     `json:"PublishAllPorts,omitempty"`
+	ReadonlyRootfs  bool                     `json:"ReadonlyRootfs,omitempty"`
 	RestartPolicy   restartPolicy            `json:"RestartPolicy,omitempty"`
 	AutoRemove      bool                     `json:"AutoRemove,omitempty"`
 	Privileged      bool                     `json:"Privileged,omitempty"`
@@ -272,6 +275,15 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 		if hc.Privileged {
 			slog.Debug("wslc container create has no --privileged; ignoring", "image", req.Image)
 		}
+		if hc.ReadonlyRootfs {
+			slog.Debug("wslc container create has no --read-only; ignoring", "image", req.Image)
+		}
+		if hc.MemorySwap != 0 {
+			slog.Debug("wslc container create has no --memory-swap; ignoring", "image", req.Image)
+		}
+		if hc.PidMode != "" {
+			slog.Debug("wslc container create has no --pid; ignoring", "image", req.Image, "pidMode", hc.PidMode)
+		}
 		for _, c := range hc.CapAdd {
 			opts = append(opts, "--cap-add", c)
 		}
@@ -361,9 +373,14 @@ func (s *Server) containerInspect(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	metaKey := strings.TrimPrefix(str(obj["Name"]), "/")
+	if metaKey == "" {
+		metaKey = name
+	}
+	meta := s.getContainerMeta(metaKey)
 	// Advertise the same synthetic ID as list/create (sha256 of the wslc
 	// name), whether the client asked by name or by ID.
-	obj["Id"] = s.Store.Register(name)
+	obj["Id"] = s.Store.Register(metaKey)
 	if obj["Name"] == nil {
 		obj["Name"] = "/" + name
 	}
@@ -373,7 +390,73 @@ func (s *Server) containerInspect(c *gin.Context) {
 	if obj["Platform"] == nil {
 		obj["Platform"] = "linux"
 	}
+	normalizeContainerInspect(obj, meta)
 	c.JSON(http.StatusOK, obj)
+}
+
+// normalizeContainerInspect fills Docker-API fields that wslc container inspect
+// omits so strongly typed clients (e.g. docker-java) do not see JSON null for
+// non-nullable booleans or integers. Existing values from wslc are preserved.
+func normalizeContainerInspect(obj map[string]any, meta containerMeta) {
+	setDefault(obj, "RestartCount", 0)
+	state, _ := obj["State"].(map[string]any)
+	if state == nil {
+		state = map[string]any{}
+		obj["State"] = state
+	}
+	status := strings.ToLower(str(state["Status"]))
+	setDefault(state, "Running", status == "running")
+	setDefault(state, "Paused", status == "paused")
+	setDefault(state, "Restarting", status == "restarting")
+	setDefault(state, "OOMKilled", false)
+	setDefault(state, "Dead", status == "dead")
+	setDefault(state, "Pid", 0)
+	setDefault(state, "ExitCode", 0)
+	setDefault(state, "Error", "")
+
+	hc, _ := obj["HostConfig"].(map[string]any)
+	if hc == nil {
+		hc = map[string]any{}
+		obj["HostConfig"] = hc
+	}
+	setDefault(hc, "ReadonlyRootfs", false)
+	setDefault(hc, "Memory", 0)
+	setDefault(hc, "MemorySwap", 0)
+	setDefault(hc, "PidMode", "")
+	setDefault(hc, "Privileged", false)
+	setDefault(hc, "AutoRemove", meta.autoRemove)
+	setDefault(hc, "PublishAllPorts", meta.publishAllPorts)
+	if hc["Tmpfs"] == nil && len(meta.tmpfs) > 0 {
+		hc["Tmpfs"] = meta.tmpfs
+	}
+
+	if mounts, ok := obj["Mounts"].([]any); ok {
+		filtered := make([]any, 0, len(mounts))
+		for _, item := range mounts {
+			m, ok := item.(map[string]any)
+			if !ok {
+				filtered = append(filtered, item)
+				continue
+			}
+			// dockerd exposes --tmpfs entries under HostConfig.Tmpfs rather than Mounts.
+			if str(m["Type"]) == "tmpfs" && len(meta.tmpfs) > 0 {
+				if _, fromTmpfs := meta.tmpfs[str(m["Destination"])]; fromTmpfs {
+					continue
+				}
+			}
+			if m["RW"] == nil && m["ReadWrite"] != nil {
+				m["RW"] = m["ReadWrite"]
+			}
+			filtered = append(filtered, m)
+		}
+		obj["Mounts"] = filtered
+	}
+}
+
+func setDefault(m map[string]any, key string, val any) {
+	if m[key] == nil {
+		m[key] = val
+	}
 }
 
 type containerMeta struct {
