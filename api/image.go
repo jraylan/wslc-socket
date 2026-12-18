@@ -295,6 +295,43 @@ func (s *Server) imageGetByName(c *gin.Context, name string) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
+	s.saveImages(c, name)
+}
+
+func (s *Server) imagesGetAll(c *gin.Context) {
+	if c.Request.Method != "GET" {
+		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
+		return
+	}
+	names := c.QueryArray("names")
+	if len(names) == 0 {
+		out, err := s.WSL.ImageList("--format", "json")
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		objs, _ := parseJSONLines(out)
+		for _, o := range objs {
+			ref := rowTag(o)
+			if ref == "" {
+				ref = str(o["ID"])
+			}
+			if ref == "" {
+				ref = str(o["Id"])
+			}
+			if ref != "" {
+				names = append(names, ref)
+			}
+		}
+	}
+	if len(names) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+		return
+	}
+	s.saveImages(c, names...)
+}
+
+func (s *Server) saveImages(c *gin.Context, names ...string) {
 	// Stream to a temp file then send: wslc image save writes the tarball
 	// to --output, so we can't pipe directly without buffering here.
 	tmp, err := os.CreateTemp("", "wslc-save-*.tar")
@@ -304,8 +341,8 @@ func (s *Server) imageGetByName(c *gin.Context, name string) {
 	}
 	defer os.Remove(tmp.Name())
 	tmp.Close()
-	if _, err := s.WSL.ImageSave(name, tmp.Name()); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if _, err := s.WSL.ImageSave(tmp.Name(), names...); err != nil {
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	f, err := os.Open(tmp.Name())
@@ -316,39 +353,7 @@ func (s *Server) imageGetByName(c *gin.Context, name string) {
 	defer f.Close()
 	c.Header("Content-Type", "application/x-tar")
 	c.Status(http.StatusOK)
-	io.Copy(c.Writer, f)
-}
-
-func (s *Server) imagesGetAll(c *gin.Context) {
-	if c.Request.Method != "GET" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
-		return
-	}
-	// wslc may not support "save all"; fall back to saving each image.
-	out, _ := s.WSL.ImageList("--format", "json")
-	objs, _ := parseJSONLines(out)
-	tmp, err := os.CreateTemp("", "wslc-all-*.tar")
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
-	defer os.Remove(tmp.Name())
-	tmp.Close()
-	for _, o := range objs {
-		ref := str(o["Id"])
-		if rt, ok := o["RepoTags"].([]any); ok && len(rt) > 0 {
-			ref = str(rt[0])
-		}
-		if ref == "" {
-			continue
-		}
-		_, _ = s.WSL.ImageSave(ref, tmp.Name())
-	}
-	f, _ := os.Open(tmp.Name())
-	defer f.Close()
-	c.Header("Content-Type", "application/x-tar")
-	c.Status(http.StatusOK)
-	io.Copy(c.Writer, f)
+	_, _ = io.Copy(c.Writer, f)
 }
 
 func (s *Server) imagePrune(c *gin.Context) {

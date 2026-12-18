@@ -442,9 +442,10 @@ func (w *WSLContainer) ImageHistory(name string) (string, error) {
 	return w.buildCmd(Image, "history", name)
 }
 
-// ImageSave saves an image as a tarball.
-func (w *WSLContainer) ImageSave(name, outFile string) (string, error) {
-	return w.buildCmd(Image, "save", "--output", outFile, name)
+// ImageSave saves one or more images into a tarball.
+func (w *WSLContainer) ImageSave(outFile string, names ...string) (string, error) {
+	args := append([]string{"save", "--output", outFile}, names...)
+	return w.buildCmd(Image, args...)
 }
 
 // ImageLoad loads an image from a tarball.

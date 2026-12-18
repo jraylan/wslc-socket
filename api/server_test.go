@@ -1036,3 +1036,42 @@ func TestImagePushStreamsNDJSONAndTag(t *testing.T) {
 		}
 	})
 }
+
+func TestImageGetAndGetAll(t *testing.T) {
+	t.Run("GET /images/get forwards names query parameter", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{WriteOutput: "TAR-BYTES"})
+		w := do(s, http.MethodGet, "/v1.57/images/get?names=repo/a:1&names=repo/b:2", "")
+		if w.Code != http.StatusOK || w.Body.String() != "TAR-BYTES" {
+			t.Fatalf("GET /images/get = %d %q", w.Code, w.Body)
+		}
+		call := rec.Last()
+		if len(call) != 6 || call[0] != "image" || call[1] != "save" || call[2] != "--output" ||
+			call[4] != "repo/a:1" || call[5] != "repo/b:2" {
+			t.Errorf("wslc call = %q", call)
+		}
+	})
+
+	t.Run("GET /images/get without names lists images via Repository/Tag and ID", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"image ls":   {Stdout: "{\"ID\":\"aaa111\",\"Repository\":\"alpine\",\"Tag\":\"3.17\"}\n{\"ID\":\"bbb222\",\"Repository\":\"<none>\",\"Tag\":\"<none>\"}\n"},
+				"image save": {WriteOutput: "ALL-TAR"},
+			},
+		})
+		w := do(s, http.MethodGet, "/v1.57/images/get", "")
+		if w.Code != http.StatusOK || w.Body.String() != "ALL-TAR" {
+			t.Fatalf("GET /images/get = %d %q", w.Code, w.Body)
+		}
+		call := rec.Last()
+		if len(call) != 6 || call[4] != "alpine:3.17" || call[5] != "bbb222" {
+			t.Errorf("wslc save call = %q", call)
+		}
+	})
+
+	t.Run("GET /images/:name/get maps missing image to 404", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stderr: "Fehlercode: WSLC_E_IMAGE_NOT_FOUND", ExitCode: 1})
+		if w := do(s, http.MethodGet, "/v1.57/images/missing:1/get", ""); w.Code != http.StatusNotFound {
+			t.Errorf("status = %d, want 404", w.Code)
+		}
+	})
+}
