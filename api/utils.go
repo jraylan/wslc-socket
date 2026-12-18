@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -530,10 +532,10 @@ func rfc3339(s string) string {
 	return s
 }
 
-// filterArgs turns the API's `filters` query parameter into wslc
-// `--filter key=value` options. Docker sends {"key":{"value":true}}; old
-// clients send {"key":["value"]}. Repeating a key means OR in both.
-func filterArgs(raw string) ([]string, error) {
+// parseFilters decodes Docker's JSON `filters` query parameter into a map from
+// filter key to its sorted active values. Keys present in the JSON object are
+// retained even when their value set is empty so callers can reject unknown keys.
+func parseFilters(raw string) (map[string][]string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
@@ -542,26 +544,36 @@ func filterArgs(raw string) ([]string, error) {
 	if err := json.Unmarshal([]byte(raw), &byKey); err != nil {
 		return nil, fmt.Errorf("invalid filters: %w", err)
 	}
-	keys := make([]string, 0, len(byKey))
-	for k := range byKey {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var args []string
-	for _, k := range keys {
+	parsed := make(map[string][]string, len(byKey))
+	for k, rawVal := range byKey {
 		var values []string
 		var set map[string]bool
-		if err := json.Unmarshal(byKey[k], &set); err == nil {
+		if err := json.Unmarshal(rawVal, &set); err == nil {
 			for v, on := range set {
 				if on {
 					values = append(values, v)
 				}
 			}
-		} else if err := json.Unmarshal(byKey[k], &values); err != nil {
+		} else if err := json.Unmarshal(rawVal, &values); err != nil {
 			return nil, fmt.Errorf("invalid filters: %q is neither an object nor a list", k)
 		}
 		sort.Strings(values)
-		for _, v := range values {
+		parsed[k] = values
+	}
+	return parsed, nil
+}
+
+// filterArgs turns the API's `filters` query parameter into wslc
+// `--filter key=value` options. Docker sends {"key":{"value":true}}; old
+// clients send {"key":["value"]}. Repeating a key means OR in both.
+func filterArgs(raw string) ([]string, error) {
+	parsed, err := parseFilters(raw)
+	if err != nil || len(parsed) == 0 {
+		return nil, err
+	}
+	var args []string
+	for _, k := range slices.Sorted(maps.Keys(parsed)) {
+		for _, v := range parsed[k] {
 			args = append(args, "--filter", k+"="+v)
 		}
 	}

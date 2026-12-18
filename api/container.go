@@ -975,7 +975,11 @@ func (s *Server) containerDelete(c *gin.Context) {
 	id := c.Param("id")
 	name := s.lookupContainerName(id)
 	force := c.Query("force") == "1" || c.Query("force") == "true"
-	if _, err := s.WSL.ContainerRemove(name, force); err != nil {
+	var opts []string
+	if v := c.Query("v"); v == "1" || strings.EqualFold(v, "true") {
+		opts = append(opts, "--volumes")
+	}
+	if _, err := s.WSL.ContainerRemove(name, force, opts...); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
@@ -984,13 +988,12 @@ func (s *Server) containerDelete(c *gin.Context) {
 }
 
 func (s *Server) containersPrune(c *gin.Context) {
-	if c.Request.Method != "POST" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
+	out, ok := s.runPrune(c, []string{"until", "label", "label!"}, s.WSL.ContainerPrune)
+	if !ok {
 		return
 	}
-	_, _ = s.WSL.ContainerPrune("--force")
 	c.JSON(http.StatusOK, gin.H{
-		"ContainersDeleted": []string{},
-		"SpaceReclaimed":    0,
+		"ContainersDeleted": parsePrunedItems(out),
+		"SpaceReclaimed":    parseReclaimedSpace(out),
 	})
 }

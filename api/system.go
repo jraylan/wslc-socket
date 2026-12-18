@@ -338,15 +338,33 @@ func (s *Server) systemPrune(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	_, _ = s.WSL.ContainerPrune("--force")
-	_, _ = s.WSL.ImagePrune("--force")
-	_, _ = s.WSL.NetworkPrune("--force")
-	_, _ = s.WSL.VolumePrune("--force")
+	parsed, err := parseFilters(c.Query("filters"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	filters, err := buildPruneFilterArgs(parsed, "until", "label", "label!")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	args := append([]string{"--force"}, filters...)
+	fns := []func(...string) (string, error){s.WSL.ContainerPrune, s.WSL.ImagePrune, s.WSL.NetworkPrune}
+	if len(parsed["until"]) == 0 {
+		fns = append(fns, s.WSL.VolumePrune)
+	}
+	outs := make([]string, 4)
+	for i, fn := range fns {
+		if outs[i], err = fn(args...); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ContainersDeleted": []string{},
-		"ImagesDeleted":     []string{},
-		"NetworksDeleted":   []string{},
-		"VolumesDeleted":    []string{},
-		"SpaceReclaimed":    0,
+		"ContainersDeleted": parsePrunedItems(outs[0]),
+		"ImagesDeleted":     parsePrunedImages(outs[1]),
+		"NetworksDeleted":   parsePrunedItems(outs[2]),
+		"VolumesDeleted":    parsePrunedItems(outs[3]),
+		"SpaceReclaimed":    parseReclaimedSpace(outs[0]) + parseReclaimedSpace(outs[1]) + parseReclaimedSpace(outs[3]),
 	})
 }
