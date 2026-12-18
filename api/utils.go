@@ -43,6 +43,12 @@ func writeJSONEvent(w io.Writer, flusher http.Flusher, payload gin.H) {
 	}
 }
 
+func closeWrite(conn net.Conn) {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
 // wslcErrorStatus maps WSLC's language-independent Win32/WSLC error codes
 // to the corresponding Docker Engine HTTP status code.
 func wslcErrorStatus(msg string) int {
