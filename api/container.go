@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"runtime"
 	"slices"
 	"sort"
@@ -956,31 +954,12 @@ func (s *Server) containerArchivePut(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "path parameter required"})
 		return
 	}
-	// The body is a tar archive to extract under path. wslc only extracts
-	// when the archive arrives on stdin ("cp - name:path"); given a .tar file
-	// as source it would copy the archive file itself into the container.
-	//
-	// It has to be a real file handle, though: wslc reading stdin from a pipe
-	// fails with "unexpected EOF" on larger archives (a 22 MB tar did; the
-	// same bytes from a file went through). Go only passes the handle
-	// straight to the child when Stdin is an *os.File, so spool it first.
-	spool, err := os.CreateTemp("", "wslc-socket-put-*.tar")
+	spool, cleanup, err := spoolTempFile("wslc-socket-put-*.tar", c.Request.Body)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	defer func() {
-		spool.Close()
-		os.Remove(spool.Name())
-	}()
-	if _, err := io.Copy(spool, c.Request.Body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "read archive: " + err.Error()})
-		return
-	}
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
+	defer cleanup()
 	if _, err := s.WSL.ContainerCpFromTar(spool, name+":"+path); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return

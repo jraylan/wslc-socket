@@ -2,7 +2,9 @@ package api
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -712,7 +714,10 @@ func TestInspectAllEntities(t *testing.T) {
 }
 
 func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
-	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "Step 1/1 : FROM alpine\nSuccessfully built\n"})
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Stdout: "Successfully built\n",
+		Stderr: "[1/1] FROM alpine\n",
+	})
 	q := "?t=dev-web:latest&dockerfile=Dockerfile.dev&target=prod&nocache=1&pull=1&buildargs=" +
 		url.QueryEscape(`{"ENV":"prod"}`) + "&labels=" + url.QueryEscape(`{"app":"web"}`)
 	w := do(s, http.MethodPost, "/v1.57/build"+q, "tar-bytes")
@@ -721,6 +726,7 @@ func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
 	}
 	want := []string{
 		"image", "build",
+		"--progress", "plain",
 		"--tag", "dev-web:latest",
 		"--file", "Dockerfile.dev",
 		"--target", "prod",
@@ -733,9 +739,64 @@ func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
 	if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], want) {
 		t.Errorf("wslc calls = %q, want %q", calls, want)
 	}
-	if !strings.Contains(w.Body.String(), `"stream":"Successfully built\n"`) {
-		t.Errorf("body = %s, want stream output", w.Body.String())
+	if got := string(rec.LastStdin()); got != "tar-bytes" {
+		t.Errorf("stdin = %q, want tar-bytes", got)
 	}
+	if !strings.Contains(w.Body.String(), `"stream":"Successfully built\n"`) {
+		t.Errorf("body = %s, want stdout stream output", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"stream":"[1/1] FROM alpine\n"`) {
+		t.Errorf("body = %s, want stderr BuildKit progress output", w.Body.String())
+	}
+
+	t.Run("handles lines larger than 1 MiB without stalling", func(t *testing.T) {
+		longLine := strings.Repeat("x", 1280*1024) + "\n"
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: longLine})
+		w := do(s, http.MethodPost, "/v1.57/build", "tar-bytes")
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST /build = %d", w.Code)
+		}
+		var combined strings.Builder
+		for _, raw := range strings.Split(strings.TrimSpace(w.Body.String()), "\n") {
+			var ev struct{ Stream string }
+			if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+				t.Fatalf("decode %q: %v", raw, err)
+			}
+			combined.WriteString(ev.Stream)
+		}
+		if combined.String() != longLine {
+			t.Errorf("combined stream len = %d, want %d", combined.Len(), len(longLine))
+		}
+	})
+
+	t.Run("delivers output before exit and cancels on client disconnect", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: "step 1\n", Delay: 10 * time.Second})
+		srv := httptest.NewServer(s.engine)
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/v1.57/build", strings.NewReader("tar"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(resp.Body).ReadString('\n')
+		if err != nil {
+			t.Fatalf("read first chunk: %v", err)
+		}
+		if !strings.Contains(line, "step 1") {
+			t.Errorf("first chunk = %q, want step 1", line)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("first chunk took %v, expected immediate delivery before process exit", elapsed)
+		}
+		cancel()
+		resp.Body.Close()
+	})
 }
 
 func TestContainerWait(t *testing.T) {
