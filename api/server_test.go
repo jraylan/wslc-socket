@@ -33,7 +33,9 @@ func TestMain(m *testing.M) {
 func newTestServer(t *testing.T, f fakewslc.Fake) (*Server, *fakewslc.Recorder) {
 	t.Helper()
 	bin, rec := fakewslc.Install(t, f)
-	return CreateServer(bin), rec
+	s := CreateServer(bin)
+	t.Cleanup(s.Close)
+	return s, rec
 }
 
 func do(s *Server, method, path, body string) *httptest.ResponseRecorder {
@@ -255,17 +257,18 @@ func TestContainersCreate(t *testing.T) {
 	if resp["Id"] != common.Sha256Hex("web") {
 		t.Errorf("Id = %v", resp["Id"])
 	}
-	want := []string{"container", "create", "--name", "web", "--rm", "nginx", "nginx", "-g", "daemon off;"}
+	want := []string{"container", "create", "--name", "web", "nginx", "nginx", "-g", "daemon off;"}
 	if got := rec.Last(); !slices.Equal(got, want) {
 		t.Errorf("wslc args\n got: %q\nwant: %q", got, want)
 	}
 }
 
-func TestContainersCreateUsesNameFromJSONOutput(t *testing.T) {
-	s, _ := newTestServer(t, fakewslc.Fake{Stdout: `{"Id":"x","Name":"real-name"}`})
+func TestContainersCreateRegistersRequestedName(t *testing.T) {
+	realID := strings.Repeat("d", 64)
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: realID + "\n"})
 	w := do(s, http.MethodPost, "/v1.57/containers/create?name=asked", `{"Image":"alpine"}`)
-	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("real-name") {
-		t.Errorf("Id = %v, want hash of the name wslc reported", got)
+	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("asked") {
+		t.Errorf("Id = %v, want hash of the container name passed to --name", got)
 	}
 }
 
