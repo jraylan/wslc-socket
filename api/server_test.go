@@ -762,3 +762,51 @@ func TestContainerWait(t *testing.T) {
 		}
 	})
 }
+
+func TestContainerLogsStreamsStdoutAndStderr(t *testing.T) {
+	t.Run("both streams multiplexed separately", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{Stdout: "out-1\n", Stderr: "err-1\n"})
+		w := do(s, http.MethodGet, "/v1.57/containers/web/logs?follow=1&stdout=1&stderr=1&timestamps=1&tail=5", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("logs = %d: %s", w.Code, w.Body)
+		}
+		if ct := w.Header().Get("Content-Type"); ct != multiplexedStream {
+			t.Errorf("Content-Type = %q, want %q", ct, multiplexedStream)
+		}
+		out, errOut := readFrames(t, w.Body.Bytes())
+		if out != "out-1\n" || errOut != "err-1\n" {
+			t.Errorf("stdout=%q stderr=%q, want out-1 and err-1", out, errOut)
+		}
+		want := []string{"container", "logs", "--follow", "--tail", "5", "--timestamps", "web"}
+		if got := rec.Last(); !slices.Equal(got, want) {
+			t.Errorf("wslc args = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("respects stdout and stderr filters", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: "out-1\n", Stderr: "err-1\n"})
+		w := do(s, http.MethodGet, "/v1.57/containers/web/logs?stderr=1", "")
+		out, errOut := readFrames(t, w.Body.Bytes())
+		if out != "" || errOut != "err-1\n" {
+			t.Errorf("stderr only: stdout=%q stderr=%q", out, errOut)
+		}
+
+		for _, q := range []string{"", "?stdout=0&stderr=0"} {
+			w2 := do(s, http.MethodGet, "/v1.57/containers/web/logs"+q, "")
+			if w2.Code != http.StatusBadRequest {
+				t.Errorf("logs%s = %d, want 400", q, w2.Code)
+			}
+		}
+	})
+
+	t.Run("missing container returns 404", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{Stderr: "no such container", ExitCode: 1})
+		w := do(s, http.MethodGet, "/v1.57/containers/missing/logs?stdout=1&stderr=1", "")
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("logs missing = %d: %s, want 404", w.Code, w.Body)
+		}
+		if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], []string{"container", "inspect", "missing"}) {
+			t.Errorf("wslc calls = %q, want single inspect", calls)
+		}
+	})
+}
