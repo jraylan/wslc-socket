@@ -9,6 +9,7 @@ package wslc
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -124,6 +125,13 @@ func (w *WSLContainer) Command(args ...string) *exec.Cmd {
 	full := append(w.globalArgs(), args...)
 	slog.Debug("wslc stream", "args", RedactArgs(full))
 	return exec.Command(w.BinaryOrDefault(), full...)
+}
+
+// CommandContext is like Command but kills the process if ctx becomes done.
+func (w *WSLContainer) CommandContext(ctx context.Context, args ...string) *exec.Cmd {
+	full := append(w.globalArgs(), args...)
+	slog.Debug("wslc stream", "args", RedactArgs(full))
+	return exec.CommandContext(ctx, w.BinaryOrDefault(), full...)
 }
 
 func exitCode(err error) int {
@@ -403,13 +411,6 @@ func (w *WSLContainer) ImagePull(name string, opts ...string) (string, error) {
 	return w.buildCmd(Image, args...)
 }
 
-// ImagePush pushes an image to a registry; opts may carry --all-tags, --quiet.
-func (w *WSLContainer) ImagePush(name string, opts ...string) (string, error) {
-	args := append([]string{"push"}, opts...)
-	args = append(args, name)
-	return w.buildCmd(Image, args...)
-}
-
 // ImageTag tags a source image as a new reference.
 func (w *WSLContainer) ImageTag(src, dst string) (string, error) {
 	return w.buildCmd(Image, "tag", src, dst)
@@ -441,9 +442,10 @@ func (w *WSLContainer) ImageHistory(name string) (string, error) {
 	return w.buildCmd(Image, "history", name)
 }
 
-// ImageSave saves an image as a tarball.
-func (w *WSLContainer) ImageSave(name, outFile string) (string, error) {
-	return w.buildCmd(Image, "save", "--output", outFile, name)
+// ImageSave saves one or more images into a tarball.
+func (w *WSLContainer) ImageSave(outFile string, names ...string) (string, error) {
+	args := append([]string{"save", "--output", outFile}, names...)
+	return w.buildCmd(Image, args...)
 }
 
 // ImageLoad loads an image from a tarball.

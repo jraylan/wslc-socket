@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -34,45 +35,97 @@ func (s *Server) imagesList(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
+// formatImageRef combines the Docker /images/create fromImage and tag query
+// parameters into the reference expected by `wslc image pull`. Docker clients
+// pass image digests (such as "sha256:...") in the tag parameter, which must be
+// joined with "@" instead of ":".
+func formatImageRef(image, tag string) string {
+	if tag == "" || strings.Contains(image, "@") {
+		return image
+	}
+	if strings.Contains(tag, ":") {
+		return image + "@" + tag
+	}
+	return image + ":" + tag
+}
+
 func (s *Server) imagesCreate(c *gin.Context) {
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	image := c.Query("fromImage")
-	tag := c.Query("tag")
-	ref := image
-	if tag != "" {
-		ref = image + ":" + tag
-	}
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
-	flusher, _ := c.Writer.(http.Flusher)
+	ref := formatImageRef(c.Query("fromImage"), c.Query("tag"))
+	// Emit a standard Docker completion status so clients such as docker-java
+	// recognize a finished pull regardless of wslc's output text or locale.
+	s.streamImageOp(c, "pull", ref, "Download complete")
+}
 
-	out, err := s.WSL.ImagePull(ref)
-	// Stream a Docker-shaped progress line per wslc output line.
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		evt := gin.H{
-			"status": line,
-			"id":     ref,
+// streamImageOp streams `wslc image <verb> <ref>` (pull or push) as Docker
+// NDJSON events. Sending 200 OK is deferred until the first output line so an
+// immediate failure returns an HTTP error status like dockerd.
+func (s *Server) streamImageOp(c *gin.Context, verb, ref, doneStatus string) {
+	cmd := s.WSL.CommandContext(c.Request.Context(), "image", verb, ref)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+
+	flusher, _ := c.Writer.(http.Flusher)
+	started := false
+	startStream := func() {
+		if started {
+			return
 		}
-		b, _ := json.Marshal(evt)
-		b = append(b, '\n')
-		c.Writer.Write(b)
+		started = true
+		c.Header("Content-Type", "application/json")
+		c.Status(http.StatusOK)
+		c.Writer.WriteHeaderNow()
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
-	if err != nil {
-		b, _ := json.Marshal(gin.H{"error": err.Error(), "id": ref})
-		b = append(b, '\n')
-		c.Writer.Write(b)
-		if flusher != nil {
-			flusher.Flush()
+
+	reader := bufio.NewReader(stdoutPipe)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			startStream()
+			writeJSONEvent(c.Writer, flusher, gin.H{"status": trimmed, "id": ref})
 		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	if err := cmd.Wait(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		if !started {
+			c.JSON(wslcErrorStatus(msg), gin.H{"message": msg})
+			return
+		}
+		// Include an empty status alongside errorDetail so clients such as
+		// docker-java's PullImageResultCallback never dereference a null status.
+		writeJSONEvent(c.Writer, flusher, gin.H{
+			"status":      "",
+			"errorDetail": gin.H{"message": msg},
+			"error":       msg,
+			"id":          ref,
+		})
+		return
+	}
+	startStream()
+	if doneStatus != "" {
+		writeJSONEvent(c.Writer, flusher, gin.H{"status": doneStatus, "id": ref})
 	}
 }
 
@@ -155,28 +208,7 @@ func (s *Server) imagePushByName(c *gin.Context, name string) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	out, err := s.WSL.ImagePush(name)
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
-	flusher, _ := c.Writer.(http.Flusher)
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		b := scanner.Bytes()
-		b = append(b, '\n')
-		c.Writer.Write(b)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	if err != nil {
-		b, _ := json.Marshal(gin.H{"error": err.Error()})
-		b = append(b, '\n')
-		c.Writer.Write(b)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
+	s.streamImageOp(c, "push", formatImageRef(name, c.Query("tag")), "")
 }
 
 func (s *Server) imageDelete(c *gin.Context) {
@@ -263,6 +295,43 @@ func (s *Server) imageGetByName(c *gin.Context, name string) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
+	s.saveImages(c, name)
+}
+
+func (s *Server) imagesGetAll(c *gin.Context) {
+	if c.Request.Method != "GET" {
+		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
+		return
+	}
+	names := c.QueryArray("names")
+	if len(names) == 0 {
+		out, err := s.WSL.ImageList("--format", "json")
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		objs, _ := parseJSONLines(out)
+		for _, o := range objs {
+			ref := rowTag(o)
+			if ref == "" {
+				ref = str(o["ID"])
+			}
+			if ref == "" {
+				ref = str(o["Id"])
+			}
+			if ref != "" {
+				names = append(names, ref)
+			}
+		}
+	}
+	if len(names) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+		return
+	}
+	s.saveImages(c, names...)
+}
+
+func (s *Server) saveImages(c *gin.Context, names ...string) {
 	// Stream to a temp file then send: wslc image save writes the tarball
 	// to --output, so we can't pipe directly without buffering here.
 	tmp, err := os.CreateTemp("", "wslc-save-*.tar")
@@ -272,8 +341,8 @@ func (s *Server) imageGetByName(c *gin.Context, name string) {
 	}
 	defer os.Remove(tmp.Name())
 	tmp.Close()
-	if _, err := s.WSL.ImageSave(name, tmp.Name()); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+	if _, err := s.WSL.ImageSave(tmp.Name(), names...); err != nil {
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	f, err := os.Open(tmp.Name())
@@ -284,39 +353,7 @@ func (s *Server) imageGetByName(c *gin.Context, name string) {
 	defer f.Close()
 	c.Header("Content-Type", "application/x-tar")
 	c.Status(http.StatusOK)
-	io.Copy(c.Writer, f)
-}
-
-func (s *Server) imagesGetAll(c *gin.Context) {
-	if c.Request.Method != "GET" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
-		return
-	}
-	// wslc may not support "save all"; fall back to saving each image.
-	out, _ := s.WSL.ImageList("--format", "json")
-	objs, _ := parseJSONLines(out)
-	tmp, err := os.CreateTemp("", "wslc-all-*.tar")
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
-	defer os.Remove(tmp.Name())
-	tmp.Close()
-	for _, o := range objs {
-		ref := str(o["Id"])
-		if rt, ok := o["RepoTags"].([]any); ok && len(rt) > 0 {
-			ref = str(rt[0])
-		}
-		if ref == "" {
-			continue
-		}
-		_, _ = s.WSL.ImageSave(ref, tmp.Name())
-	}
-	f, _ := os.Open(tmp.Name())
-	defer f.Close()
-	c.Header("Content-Type", "application/x-tar")
-	c.Status(http.StatusOK)
-	io.Copy(c.Writer, f)
+	_, _ = io.Copy(c.Writer, f)
 }
 
 func (s *Server) imagePrune(c *gin.Context) {
