@@ -222,7 +222,7 @@ func (s *Server) imageDeleteByName(c *gin.Context, name string) {
 	}
 	force := c.Query("force") == "1" || c.Query("force") == "true"
 	if _, err := s.WSL.ImageRemove(name, force); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, []gin.H{{"Untagged": name}, {"Deleted": name}})
