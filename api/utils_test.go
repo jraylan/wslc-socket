@@ -313,6 +313,23 @@ func TestNormalizeContainerSummary(t *testing.T) {
 			t.Errorf("Names = %v", got["Names"])
 		}
 	})
+	t.Run("parses wslc CLI port strings", func(t *testing.T) {
+		got := normalizeContainerSummary(map[string]any{
+			"Names": "web",
+			"Ports": "127.0.0.1:18091->80/tcp, [::1]:8443->443/tcp, 53/udp, 0.0.0.0:8000-8001->80-81/tcp",
+		})
+		ports := got["Ports"].([]map[string]any)
+		want := []map[string]any{
+			{"IP": "127.0.0.1", "PrivatePort": 80, "PublicPort": 18091, "Type": "tcp"},
+			{"IP": "::1", "PrivatePort": 443, "PublicPort": 8443, "Type": "tcp"},
+			{"PrivatePort": 53, "Type": "udp"},
+			{"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8000, "Type": "tcp"},
+			{"IP": "0.0.0.0", "PrivatePort": 81, "PublicPort": 8001, "Type": "tcp"},
+		}
+		if !reflect.DeepEqual(ports, want) {
+			t.Errorf("Ports\n got: %#v\nwant: %#v", ports, want)
+		}
+	})
 }
 
 func TestNormalizeVolumeObj(t *testing.T) {
@@ -531,6 +548,80 @@ func TestBuildCreateArgs(t *testing.T) {
 		}})
 		if !slices.Equal(opts, []string{"--restart", "always"}) {
 			t.Errorf("opts = %q", opts)
+		}
+	})
+
+	t.Run("ephemeral ports and host IP bindings", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			Image: "nginx",
+			HostConfig: &hostConfig{
+				PortBindings: map[string][]portBinding{
+					"80/tcp":   {{HostPort: ""}},
+					"443/tcp":  {{HostIP: "127.0.0.1", HostPort: ""}},
+					"8080/tcp": {{HostIP: "127.0.0.1", HostPort: "18080"}},
+					"8443/tcp": {{HostIP: "::1", HostPort: ""}},
+					"53/udp":   {{HostPort: "0"}},
+					"5432/tcp": {},
+				},
+			},
+		})
+		want := []string{
+			"--publish", "127.0.0.1::443",
+			"--publish", "53/udp",
+			"--publish", "5432",
+			"--publish", "80",
+			"--publish", "127.0.0.1:18080:8080",
+			"--publish", "[::1]::8443",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
+		}
+	})
+
+	t.Run("publish all ports includes runtime exposed ports", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			Image: "postgres:16-alpine",
+			ExposedPorts: map[string]struct{}{
+				"5432/tcp": {},
+				"8080/tcp": {},
+			},
+			HostConfig: &hostConfig{
+				PortBindings: map[string][]portBinding{
+					"8080/tcp": {{HostIP: "127.0.0.1", HostPort: "18080"}},
+				},
+				PublishAllPorts: true,
+			},
+		})
+		want := []string{
+			"--publish", "127.0.0.1:18080:8080",
+			"--publish", "5432",
+			"--publish-all",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
+		}
+	})
+
+	t.Run("tmpfs, memory and cpus", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			Image: "alpine",
+			HostConfig: &hostConfig{
+				Memory:   512 * 1024 * 1024,
+				NanoCpus: 1_500_000_000,
+				Tmpfs: map[string]string{
+					"/tmp": "rw,mode=1777,size=256m",
+					"/run": "",
+				},
+			},
+		})
+		want := []string{
+			"--memory", "536870912",
+			"--cpus", "1.5",
+			"--tmpfs", "/run",
+			"--tmpfs", "/tmp:rw,mode=1777,size=256m",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
 		}
 	})
 }

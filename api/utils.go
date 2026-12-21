@@ -2,7 +2,9 @@ package api
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -30,6 +32,28 @@ var apiHeader = map[string]string{
 func writeDefaultHeader(w func(string, string)) {
 	for k := range apiHeader {
 		w(k, apiHeader[k])
+	}
+}
+
+func randomContainerName() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "wslc-" + hex.EncodeToString(b[:])
+}
+
+// wslcErrorStatus maps WSLC's language-independent Win32/WSLC error codes
+// to the corresponding Docker Engine HTTP status code.
+func wslcErrorStatus(msg string) int {
+	switch {
+	case strings.Contains(msg, "WSLC_E_IMAGE_NOT_FOUND"),
+		strings.Contains(msg, "WSLC_E_CONTAINER_NOT_FOUND"),
+		strings.Contains(msg, "ERROR_PATH_NOT_FOUND"):
+		return http.StatusNotFound
+	case strings.Contains(msg, "ERROR_ALREADY_EXISTS"),
+		strings.Contains(msg, "ERROR_SHARING_VIOLATION"):
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
 	}
 }
 
@@ -424,6 +448,80 @@ func unquoteCommand(s string) string {
 	return s
 }
 
+// parseContainerPorts converts wslc container list Ports into Docker API Port
+// objects. wslc container ls --format json emits a comma-separated summary
+// string such as "127.0.0.1:18091->80/tcp, 8080/tcp" rather than JSON objects.
+func parseContainerPorts(v any) []map[string]any {
+	if arr := normalizeObjectSlice(v); len(arr) > 0 {
+		return arr
+	}
+	raw, _ := v.(string)
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" || raw == "[]" {
+		return []map[string]any{}
+	}
+	out := make([]map[string]any, 0)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		hostPart, containerPart, hasArrow := strings.Cut(entry, "->")
+		if !hasArrow {
+			containerPart, hostPart = entry, ""
+		}
+		privRange, proto, hasProto := strings.Cut(strings.TrimSpace(containerPart), "/")
+		if !hasProto || proto == "" {
+			proto = "tcp"
+		}
+		privStart, privEnd, ok := parsePortRange(privRange)
+		if !ok {
+			continue
+		}
+		if !hasArrow {
+			for port := privStart; port <= privEnd; port++ {
+				out = append(out, map[string]any{"PrivatePort": port, "Type": proto})
+			}
+			continue
+		}
+		hostIP, hostRange := "", strings.TrimSpace(hostPart)
+		if strings.Contains(hostRange, ":") {
+			var err error
+			if hostIP, hostRange, err = net.SplitHostPort(hostRange); err != nil {
+				continue
+			}
+		}
+		pubStart, pubEnd, ok := parsePortRange(hostRange)
+		if !ok || (pubEnd-pubStart) != (privEnd-privStart) {
+			continue
+		}
+		for i := 0; i <= privEnd-privStart; i++ {
+			p := map[string]any{"PrivatePort": privStart + i, "PublicPort": pubStart + i, "Type": proto}
+			if hostIP != "" {
+				p["IP"] = hostIP
+			}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func parsePortRange(s string) (start, end int, ok bool) {
+	a, b, isRange := strings.Cut(strings.TrimSpace(s), "-")
+	p1, err := strconv.Atoi(strings.TrimSpace(a))
+	if err != nil || p1 < 0 || p1 > 65535 {
+		return 0, 0, false
+	}
+	if !isRange {
+		return p1, p1, true
+	}
+	p2, err := strconv.Atoi(strings.TrimSpace(b))
+	if err != nil || p2 < p1 || p2 > 65535 {
+		return 0, 0, false
+	}
+	return p1, p2, true
+}
+
 func normalizeContainerSummary(o map[string]any) gin.H {
 	name := str(o["Name"])
 	if name == "" {
@@ -455,7 +553,7 @@ func normalizeContainerSummary(o map[string]any) gin.H {
 		"Created":  createdUnix(o),
 		"Status":   str(o["Status"]),
 		"State":    str(o["State"]),
-		"Ports":    normalizeObjectSlice(o["Ports"]),
+		"Ports":    parseContainerPorts(o["Ports"]),
 		"Labels":   normalizeStringMap(o["Labels"]),
 		"Networks": networks,
 		"Mounts":   normalizeObjectSlice(o["Mounts"]),

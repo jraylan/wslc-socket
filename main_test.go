@@ -35,40 +35,71 @@ func TestListenEndpointBadTCP(t *testing.T) {
 	}
 }
 
+// acceptTimeout bounds how long a test waits for a client to be accepted. The
+// windows-latest runners sometimes complete the client's CreateFile while the
+// listener's overlapped ConnectNamedPipe never reports the connection, which
+// leaves Accept blocked forever and hangs the whole run until go test's own
+// timeout. go-winio v0.6.4 is the latest and still behaves this way.
+const acceptTimeout = 10 * time.Second
+
 func TestListenEndpointNamedPipe(t *testing.T) {
-	name := fmt.Sprintf("wslc-socket-test-%d", time.Now().UnixNano())
-	want := `\\.\pipe\` + name
-
-	for _, endpoint := range []string{want, "npipe:////./pipe/" + name} {
-		t.Run(endpoint, func(t *testing.T) {
-			ln, resolved, err := listenEndpoint(endpoint)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer ln.Close()
-			if resolved != want {
-				t.Errorf("resolved = %q, want %q", resolved, want)
-			}
-
-			accepted := make(chan error, 1)
-			go func() {
-				c, err := ln.Accept()
-				if err == nil {
-					c.Close()
+	for _, tc := range []struct{ name, scheme string }{{"pipe-path", ""}, {"npipe-uri", "npipe:"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lastErr error
+			for attempt := 0; attempt < 3; attempt++ {
+				name := fmt.Sprintf("wslc-socket-test-%d-%d", time.Now().UnixNano(), attempt)
+				want := `\\.\pipe\` + name
+				endpoint := tc.scheme + "////./pipe/" + name
+				if tc.scheme == "" {
+					endpoint = want
 				}
-				accepted <- err
-			}()
-
-			timeout := 2 * time.Second
-			conn, err := winio.DialPipe(want, &timeout)
-			if err != nil {
-				t.Fatalf("dial %s: %v", want, err)
+				lastErr = checkPipeEndpoint(endpoint, want)
+				if lastErr == nil {
+					break
+				}
+				t.Logf("attempt %d on %s: %v", attempt+1, want, lastErr)
 			}
-			conn.Close()
-			if err := <-accepted; err != nil {
-				t.Fatalf("accept: %v", err)
+			if lastErr != nil {
+				t.Fatal(lastErr)
 			}
 		})
+	}
+}
+
+func checkPipeEndpoint(endpoint, want string) error {
+	ln, resolved, err := listenEndpoint(endpoint)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", endpoint, err)
+	}
+	defer ln.Close()
+	if resolved != want {
+		return fmt.Errorf("resolved = %q, want %q", resolved, want)
+	}
+
+	accepted := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			c.Close()
+		}
+		accepted <- err
+	}()
+
+	timeout := 2 * time.Second
+	conn, err := winio.DialPipe(want, &timeout)
+	if err != nil {
+		return fmt.Errorf("dial %s: %w", want, err)
+	}
+	conn.Close()
+
+	select {
+	case err := <-accepted:
+		if err != nil {
+			return fmt.Errorf("accept: %w", err)
+		}
+		return nil
+	case <-time.After(acceptTimeout):
+		return fmt.Errorf("accept: no connection within %s", acceptTimeout)
 	}
 }
 
