@@ -320,13 +320,12 @@ func (s *Server) imagesGetAll(c *gin.Context) {
 }
 
 func (s *Server) imagePrune(c *gin.Context) {
-	if c.Request.Method != "POST" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
+	out, ok := s.runPrune(c, []string{"dangling", "until", "label", "label!"}, s.WSL.ImagePrune)
+	if !ok {
 		return
 	}
-	_, _ = s.WSL.ImagePrune("--force")
 	c.JSON(http.StatusOK, gin.H{
-		"ImagesDeleted":  []string{},
-		"SpaceReclaimed": 0,
+		"ImagesDeleted":  parsePrunedImages(out),
+		"SpaceReclaimed": parseReclaimedSpace(out),
 	})
 }
