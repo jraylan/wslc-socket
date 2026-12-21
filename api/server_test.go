@@ -31,7 +31,9 @@ func TestMain(m *testing.M) {
 func newTestServer(t *testing.T, f fakewslc.Fake) (*Server, *fakewslc.Recorder) {
 	t.Helper()
 	bin, rec := fakewslc.Install(t, f)
-	return CreateServer(bin), rec
+	s := CreateServer(bin)
+	t.Cleanup(s.Close)
+	return s, rec
 }
 
 func do(s *Server, method, path, body string) *httptest.ResponseRecorder {
