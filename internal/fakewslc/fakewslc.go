@@ -1,8 +1,8 @@
 // Package fakewslc lets tests stand in for wslc.exe without installing it.
 //
-// The test binary re-executes itself as the "wslc" binary. Call Main from the
-// package's TestMain; when the process was started by Install, Main records
-// the arguments, prints the canned output and exits before any test runs.
+// Install hands out a small helper binary (cmd/fakewslc) as the "wslc" binary.
+// When that process is started by Install, Main records the arguments, prints
+// the canned output and exits.
 package fakewslc
 
 import (
@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -98,11 +101,38 @@ type Recorder struct {
 
 // Install configures the environment so that running the returned binary path
 // behaves as the fake. It uses t.Setenv, so the calling test can't be parallel.
+// helperBinary builds the fake wslc executable once per test run.
+//
+// The fake used to be the test binary itself. Under -race every spawn of it
+// paid for the race runtime's startup, about a second on Windows, so packages
+// that call wslc dozens of times took a minute in CI. The helper is built
+// without -race: it only replays canned output, so it has no races to find.
+var helperBinary = sync.OnceValues(func() (string, error) {
+	_, file, _, _ := runtime.Caller(0)
+	cmdDir := filepath.Join(filepath.Dir(file), "cmd", "fakewslc")
+	dir, err := os.MkdirTemp("", "fakewslc-")
+	if err != nil {
+		return "", err
+	}
+	exe := filepath.Join(dir, "fakewslc.exe")
+	cmd := exec.Command("go", "build", "-o", exe, ".")
+	cmd.Dir = cmdDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("%v: %s", err, out)
+	}
+	return exe, nil
+})
+
 func Install(t *testing.T, f Fake) (bin string, rec *Recorder) {
 	t.Helper()
-	exe, err := os.Executable()
+	exe, err := helperBinary()
 	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
+		// Without a Go toolchain at test time, fall back to the test binary.
+		t.Logf("building the fake wslc helper, falling back to the test binary: %v", err)
+		exe, err = os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
 	}
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "calls.jsonl")
