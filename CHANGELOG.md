@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.2](https://github.com/jraylan/wslc-socket/compare/v1.2.1...v1.2.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* Docker Engine API compatibility fixes (ping, ports, error status, resource flags) ([#31](https://github.com/jraylan/wslc-socket/issues/31)) ([079ba9a](https://github.com/jraylan/wslc-socket/commit/079ba9a7374d944ed4ac59625895e249d2bba400))
+
 ## [1.2.1](https://github.com/jraylan/wslc-socket/compare/v1.2.0...v1.2.1) (2026-12-13)
 
 
