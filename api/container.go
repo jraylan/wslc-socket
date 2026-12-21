@@ -108,12 +108,14 @@ type hostConfig struct {
 	NanoCpus        int64                    `json:"NanoCpus,omitempty"`
 	NetworkMode     string                   `json:"NetworkMode,omitempty"`
 	PortBindings    map[string][]portBinding `json:"PortBindings,omitempty"`
+	PublishAllPorts bool                     `json:"PublishAllPorts,omitempty"`
 	RestartPolicy   restartPolicy            `json:"RestartPolicy,omitempty"`
 	AutoRemove      bool                     `json:"AutoRemove,omitempty"`
 	Privileged      bool                     `json:"Privileged,omitempty"`
 	CapAdd          []string                 `json:"CapAdd,omitempty"`
 	CapDrop         []string                 `json:"CapDrop,omitempty"`
 	Mounts          []mountSpec              `json:"Mounts,omitempty"`
+	Tmpfs           map[string]string        `json:"Tmpfs,omitempty"`
 }
 
 type portBinding struct {
@@ -156,6 +158,50 @@ func parseBind(b string) (src, dst, mode string, ok bool) {
 		return "", "", "", false
 	}
 	return src, dst, mode, true
+}
+
+// formatPublishArg builds a `wslc container create --publish` argument from a
+// Docker PortBindings entry. wslc rejects a leading colon like ":80" when no
+// host port is set, so ephemeral ports are passed as "<port>" or "<ip>::<port>".
+func formatPublishArg(containerPort string, pb portBinding) string {
+	port, proto, _ := strings.Cut(strings.TrimSpace(containerPort), "/")
+	target := port
+	if proto != "" && proto != "tcp" {
+		target = port + "/" + proto
+	}
+	hostIP := strings.TrimSpace(pb.HostIP)
+	if strings.Contains(hostIP, ":") && !(strings.HasPrefix(hostIP, "[") && strings.HasSuffix(hostIP, "]")) {
+		hostIP = "[" + hostIP + "]"
+	}
+	hostPort := strings.TrimSpace(pb.HostPort)
+	if hostPort == "0" {
+		hostPort = ""
+	}
+	switch {
+	case hostIP != "" && hostPort != "":
+		return hostIP + ":" + hostPort + ":" + target
+	case hostIP != "":
+		return hostIP + "::" + target
+	case hostPort != "":
+		return hostPort + ":" + target
+	default:
+		return target
+	}
+}
+
+func hasPortBinding(bindings map[string][]portBinding, port string) bool {
+	if _, ok := bindings[port]; ok {
+		return true
+	}
+	if !strings.Contains(port, "/") {
+		_, ok := bindings[port+"/tcp"]
+		return ok
+	}
+	if base, ok := strings.CutSuffix(port, "/tcp"); ok {
+		_, found := bindings[base]
+		return found
+	}
+	return false
 }
 
 // buildCreateArgs translates a Docker container create request into wslc
@@ -243,10 +289,57 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 			}
 			opts = append(opts, "--mount", spec)
 		}
-		for containerPort, bindings := range hc.PortBindings {
-			for _, pb := range bindings {
-				pub := pb.HostPort + ":" + strings.Split(containerPort, "/")[0]
-				opts = append(opts, "--publish", pub)
+		if len(hc.PortBindings) > 0 {
+			ports := make([]string, 0, len(hc.PortBindings))
+			for p := range hc.PortBindings {
+				ports = append(ports, p)
+			}
+			sort.Strings(ports)
+			for _, containerPort := range ports {
+				bindings := hc.PortBindings[containerPort]
+				if len(bindings) == 0 {
+					opts = append(opts, "--publish", formatPublishArg(containerPort, portBinding{}))
+					continue
+				}
+				for _, pb := range bindings {
+					opts = append(opts, "--publish", formatPublishArg(containerPort, pb))
+				}
+			}
+		}
+		if hc.PublishAllPorts {
+			if len(req.ExposedPorts) > 0 {
+				exposed := make([]string, 0, len(req.ExposedPorts))
+				for p := range req.ExposedPorts {
+					if !hasPortBinding(hc.PortBindings, p) {
+						exposed = append(exposed, p)
+					}
+				}
+				sort.Strings(exposed)
+				for _, p := range exposed {
+					opts = append(opts, "--publish", formatPublishArg(p, portBinding{}))
+				}
+			}
+			opts = append(opts, "--publish-all")
+		}
+		if hc.Memory > 0 {
+			opts = append(opts, "--memory", strconv.FormatInt(hc.Memory, 10))
+		}
+		if hc.NanoCpus > 0 {
+			opts = append(opts, "--cpus", strconv.FormatFloat(float64(hc.NanoCpus)/1e9, 'f', -1, 64))
+		}
+		if len(hc.Tmpfs) > 0 {
+			paths := make([]string, 0, len(hc.Tmpfs))
+			for p := range hc.Tmpfs {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			for _, p := range paths {
+				val := strings.TrimSpace(hc.Tmpfs[p])
+				if val != "" {
+					opts = append(opts, "--tmpfs", p+":"+val)
+				} else {
+					opts = append(opts, "--tmpfs", p)
+				}
 			}
 		}
 		if hc.NetworkMode != "" && hc.NetworkMode != "default" && hc.NetworkMode != "host" {
@@ -321,12 +414,12 @@ func (s *Server) containersCreate(c *gin.Context) {
 	}
 	name := c.Query("name")
 	if name == "" {
-		name = "wslc-" + common.Sha256Hex(time.Now().String())[:12]
+		name = randomContainerName()
 	}
 	opts, cmdArgs := buildCreateArgs(&req)
 	out, err := s.WSL.ContainerCreate(name, req.Image, cmdArgs, opts...)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	// Try to extract the real name from wslc output; fall back to the requested one.
@@ -383,6 +476,18 @@ func (s *Server) containerInspect(c *gin.Context) {
 	if obj["Platform"] == nil {
 		obj["Platform"] = "linux"
 	}
+	// wslc container inspect places port bindings under top-level "Ports"
+	// instead of "NetworkSettings.Ports", where Docker clients read them.
+	if ports, ok := obj["Ports"]; ok && ports != nil {
+		ns, _ := obj["NetworkSettings"].(map[string]any)
+		if ns == nil {
+			ns = map[string]any{}
+			obj["NetworkSettings"] = ns
+		}
+		if ns["Ports"] == nil {
+			ns["Ports"] = ports
+		}
+	}
 	c.JSON(http.StatusOK, obj)
 }
 
@@ -393,7 +498,7 @@ func (s *Server) containerStart(c *gin.Context) {
 	}
 	name := s.lookupContainerName(c.Param("id"))
 	if _, err := s.WSL.ContainerStart(name); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -410,7 +515,7 @@ func (s *Server) containerStop(c *gin.Context) {
 		opts = append(opts, "--time", t)
 	}
 	if _, err := s.WSL.ContainerStop(name, opts...); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -423,7 +528,7 @@ func (s *Server) containerRestart(c *gin.Context) {
 	}
 	name := s.lookupContainerName(c.Param("id"))
 	if _, err := s.WSL.ContainerRestart(name); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -437,7 +542,7 @@ func (s *Server) containerKill(c *gin.Context) {
 	name := s.lookupContainerName(c.Param("id"))
 	signal := c.Query("signal")
 	if _, err := s.WSL.ContainerKill(name, signal); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -976,7 +1081,7 @@ func (s *Server) containerDelete(c *gin.Context) {
 	name := s.lookupContainerName(id)
 	force := c.Query("force") == "1" || c.Query("force") == "true"
 	if _, err := s.WSL.ContainerRemove(name, force); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	s.Store.Forget(id)

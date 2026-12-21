@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,19 +59,42 @@ func decode[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 func TestPing(t *testing.T) {
 	s, rec := newTestServer(t, fakewslc.Fake{})
 
-	w := do(s, http.MethodGet, "/_ping", "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /_ping = %d", w.Code)
+	paths := []string{"/_ping"}
+	for minor := MIN_API_MINOR_VERSION; minor <= CURRENT_API_MINOR_VERSION; minor++ {
+		paths = append(paths, "/v1."+itoa(minor)+"/_ping")
 	}
-	for k, v := range apiHeader {
-		if got := w.Header().Get(k); got != v {
-			t.Errorf("header %s = %q, want %q", k, got, v)
+	for _, path := range paths {
+		w := do(s, http.MethodGet, path, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, w.Code)
+		}
+		if w.Body.String() != "OK" {
+			t.Errorf("GET %s body = %q, want %q", path, w.Body.String(), "OK")
+		}
+		for k, v := range apiHeader {
+			if got := w.Header().Get(k); got != v {
+				t.Errorf("%s header %s = %q, want %q", path, k, got, v)
+			}
+		}
+
+		hw := do(s, http.MethodHead, path, "")
+		if hw.Code != http.StatusOK {
+			t.Errorf("HEAD %s = %d", path, hw.Code)
+		}
+		if hw.Body.Len() != 0 {
+			t.Errorf("HEAD %s body = %q, want empty", path, hw.Body.String())
 		}
 	}
 
-	if w := do(s, http.MethodHead, "/_ping", ""); w.Code != http.StatusOK {
-		t.Errorf("HEAD /_ping = %d", w.Code)
+	for _, path := range []string{
+		"/v1." + itoa(MIN_API_MINOR_VERSION-1) + "/_ping",
+		"/v1." + itoa(CURRENT_API_MINOR_VERSION+1) + "/_ping",
+	} {
+		if w := do(s, http.MethodGet, path, ""); w.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, w.Code)
+		}
 	}
+
 	if calls := rec.Calls(); len(calls) != 0 {
 		t.Errorf("ping should not call wslc, got %q", calls)
 	}
@@ -110,7 +134,7 @@ func TestVersion(t *testing.T) {
 	for k, want := range map[string]any{
 		"Version":       "3.0.5.0",
 		"ApiVersion":    API_VERSION,
-		"MinAPIVersion": "1.54",
+		"MinAPIVersion": "1.44",
 		"GitCommit":     nil,
 		"BuildTime":     "2026-12-04T03:00:00Z",
 		"Os":            "linux",
@@ -265,6 +289,68 @@ func TestContainersCreateUsesNameFromJSONOutput(t *testing.T) {
 	w := do(s, http.MethodPost, "/v1.57/containers/create?name=asked", `{"Image":"alpine"}`)
 	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("real-name") {
 		t.Errorf("Id = %v, want hash of the name wslc reported", got)
+	}
+}
+
+func TestContainersCreateAnonymousUniqueAndErrors(t *testing.T) {
+	t.Run("parallel anonymous names are unique", func(t *testing.T) {
+		s, rec := newTestServer(t, fakewslc.Fake{})
+		const n = 16
+		var wg sync.WaitGroup
+		wg.Add(n)
+		for range n {
+			go func() {
+				defer wg.Done()
+				if w := do(s, http.MethodPost, "/v1.57/containers/create", `{"Image":"alpine"}`); w.Code != http.StatusCreated {
+					t.Errorf("status = %d: %s", w.Code, w.Body)
+				}
+			}()
+		}
+		wg.Wait()
+		seen := map[string]bool{}
+		for _, call := range rec.Calls() {
+			idx := slices.Index(call, "--name")
+			if idx < 0 || idx+1 >= len(call) {
+				t.Fatalf("missing --name in %q", call)
+			}
+			name := call[idx+1]
+			if !strings.HasPrefix(name, "wslc-") || seen[name] {
+				t.Errorf("duplicate or malformed anonymous name %q", name)
+			}
+			seen[name] = true
+		}
+		if len(seen) != n {
+			t.Errorf("unique names = %d, want %d", len(seen), n)
+		}
+	})
+
+	t.Run("maps conflict and missing image status codes", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stderr: "Fehlercode: ERROR_ALREADY_EXISTS", ExitCode: 1})
+		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=dup", `{"Image":"alpine"}`); w.Code != http.StatusConflict {
+			t.Errorf("conflict status = %d, want 409", w.Code)
+		}
+		s2, _ := newTestServer(t, fakewslc.Fake{Stderr: "Fehlercode: WSLC_E_IMAGE_NOT_FOUND", ExitCode: 1})
+		if w := do(s2, http.MethodPost, "/v1.57/containers/create?name=x", `{"Image":"missing"}`); w.Code != http.StatusNotFound {
+			t.Errorf("missing image status = %d, want 404", w.Code)
+		}
+	})
+}
+
+func TestImageDeleteStatusCodes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stderr string
+		want   int
+	}{
+		"not found": {"Fehlercode: WSLC_E_IMAGE_NOT_FOUND", http.StatusNotFound},
+		"in use":    {"Fehlercode: ERROR_SHARING_VIOLATION", http.StatusConflict},
+		"other":     {"Fehlercode: E_FAIL", http.StatusInternalServerError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := newTestServer(t, fakewslc.Fake{Stderr: tc.stderr, ExitCode: 1})
+			if w := do(s, http.MethodDelete, "/v1.57/images/app:1", ""); w.Code != tc.want {
+				t.Errorf("DELETE /images/app:1 = %d, want %d", w.Code, tc.want)
+			}
+		})
 	}
 }
 
@@ -479,6 +565,61 @@ func TestContainerInspectUnwrapsArray(t *testing.T) {
 	if got["State"].(map[string]any)["Running"] != true {
 		t.Errorf("State = %v", got["State"])
 	}
+}
+
+func TestContainerInspectMapsPortsIntoNetworkSettings(t *testing.T) {
+	t.Run("with existing NetworkSettings", func(t *testing.T) {
+		raw := `[{"Id":"c1","Name":"/db","Ports":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"54321"}]},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}}}}]`
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: raw})
+		w := do(s, http.MethodGet, "/v1.57/containers/db/json", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		ns := got["NetworkSettings"].(map[string]any)
+		ports := ns["Ports"].(map[string]any)
+		bindings := ports["5432/tcp"].([]any)
+		if len(bindings) != 1 {
+			t.Fatalf("bindings = %v", bindings)
+		}
+		b := bindings[0].(map[string]any)
+		if b["HostIp"] != "127.0.0.1" || b["HostPort"] != "54321" {
+			t.Errorf("binding = %v", b)
+		}
+		if ns["Networks"].(map[string]any)["bridge"].(map[string]any)["IPAddress"] != "172.17.0.2" {
+			t.Errorf("Networks lost: %v", ns["Networks"])
+		}
+	})
+
+	t.Run("without NetworkSettings", func(t *testing.T) {
+		raw := `[{"Id":"c1","Name":"/web","Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}}]`
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: raw})
+		w := do(s, http.MethodGet, "/v1.57/containers/web/json", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		ns := got["NetworkSettings"].(map[string]any)
+		ports := ns["Ports"].(map[string]any)
+		b := ports["80/tcp"].([]any)[0].(map[string]any)
+		if b["HostPort"] != "18080" {
+			t.Errorf("binding = %v", b)
+		}
+	})
+
+	t.Run("keeps existing NetworkSettings.Ports", func(t *testing.T) {
+		raw := `[{"Id":"c1","Name":"/web","Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"9999"}]},"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}}]`
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: raw})
+		w := do(s, http.MethodGet, "/v1.57/containers/web/json", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		b := got["NetworkSettings"].(map[string]any)["Ports"].(map[string]any)["80/tcp"].([]any)[0].(map[string]any)
+		if b["HostPort"] != "8080" {
+			t.Errorf("HostPort = %v, want existing 8080 preserved", b["HostPort"])
+		}
+	})
 }
 
 // wslc 3.0.5 prints the network summary with booleans as strings.
