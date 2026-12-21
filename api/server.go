@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,6 +35,14 @@ type Server struct {
 
 	versionOnce sync.Once
 	engineVer   string
+
+	startMu   sync.Mutex
+	startWait map[string][]chan bool
+	meta      map[string]*containerMeta
+	closed    bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	bgWG      sync.WaitGroup
 }
 
 // engineVersion is the version of wslc on this machine (what `wsl --version`
@@ -57,10 +66,13 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 		slog.Error("panic in handler", "path", c.Request.URL.Path, "panic", err, "stack", string(debug.Stack()))
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"message": ERROR_500})
 	}))
+	ctx, cancel := context.WithCancel(context.Background())
 	s = &Server{
 		engine: engine,
 		Store:  storage.NewStore(),
 		WSL:    wslc.NewWSLContainer(wslBin),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 
 	s.engine.Use(func(c *gin.Context) {
@@ -158,6 +170,16 @@ func (s *Server) createApiRouter(major int, minor int) {
 
 func (s *Server) Listen(listener net.Listener) error {
 	return s.engine.RunListener(listener)
+}
+
+// Close releases background resources held by the server, such as active
+// auto-remove watchers.
+func (s *Server) Close() {
+	s.startMu.Lock()
+	s.closed = true
+	s.startMu.Unlock()
+	s.cancel()
+	s.bgWG.Wait()
 }
 
 // handleNoRoute dispatches versioned routes whose entity name contains slashes

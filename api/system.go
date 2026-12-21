@@ -123,7 +123,7 @@ func (s *Server) events(c *gin.Context) {
 	// line to a Docker event shape and forward.
 	// Since the WSLContainer.buildCmd buffers stdout, we exec wslc.exe
 	// directly here for streaming.
-	cmd := s.WSL.Command("events")
+	cmd := s.WSL.CommandContext(c.Request.Context(), "events")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -137,11 +137,6 @@ func (s *Server) events(c *gin.Context) {
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	ctx := c.Request.Context()
-	go func() {
-		<-ctx.Done()
-		_ = cmd.Process.Kill()
-	}()
 	for scanner.Scan() {
 		raw := scanner.Bytes()
 		var wslcEvt map[string]any
