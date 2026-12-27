@@ -2,8 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -14,7 +16,16 @@ import (
 // everything. Prune deletes data, so a filter that can't narrow the selection
 // is an error rather than "no filter".
 func checkPruneFilters(c *gin.Context) {
-	if err := validatePruneFilters(c.Query("filters")); err != nil {
+	// URL.Query drops pairs it can't decode, which would turn a mangled filter
+	// into no filter at all, so parse the query strictly here.
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err == nil && len(query["filters"]) > 1 {
+		err = errors.New("filters given more than once")
+	}
+	if err == nil {
+		err = validatePruneFilters(query.Get("filters"))
+	}
+	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 	}
 }

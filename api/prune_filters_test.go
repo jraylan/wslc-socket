@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -28,6 +29,19 @@ func TestPruneRejectsFiltersThatMatchEverything(t *testing.T) {
 			for _, f := range bad {
 				if w := do(s, http.MethodPost, path+"?filters="+url.QueryEscape(f), ""); w.Code != http.StatusBadRequest {
 					t.Errorf("filters=%s: status = %d, want 400", f, w.Code)
+				}
+			}
+			for _, q := range []string{
+				`filters=%7B%22label%22%3A%5B%22a%22%5D%7D%zz`, // bad escape
+				`filters={"label":["a;b"]}`,                    // raw semicolon
+				`filters=%7B%7D&filters=%7B%7D`,
+			} {
+				req := httptest.NewRequest(http.MethodPost, path, nil)
+				req.URL.RawQuery = q
+				w := httptest.NewRecorder()
+				s.engine.ServeHTTP(w, req)
+				if w.Code != http.StatusBadRequest {
+					t.Errorf("query %s: status = %d, want 400", q, w.Code)
 				}
 			}
 			if calls := rec.Calls(); len(calls) != 0 {
