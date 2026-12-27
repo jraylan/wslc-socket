@@ -115,6 +115,16 @@ Container and exec IDs are SHA-256 hashes of the `wslc` container name, kept in 
 
 `/info` and `/version` report fixed values in places where `wslc` has nothing equivalent (swarm is always inactive, the kernel version reads `wslc`). Tools that branch on those fields may behave a little differently than they would against a real daemon.
 
+## Known limitations
+
+### Source IP of connections from the host
+
+When you reach a published port through `localhost`, the container sees the connection coming from `169.254.73.254`, not from `127.0.0.1` or the bridge gateway (`172.17.0.1`). This was measured with `wslc` 3.0.5, on the default bridge and on user-defined networks, with and without a host IP in `-p`.
+
+If your application only accepts certain client IPs, add `169.254.73.254/32` to its allowlist. Every connection made through `localhost` shares that address, so it doesn't tell you which program on the host connected.
+
+The address is set by `wslc`'s own port relay. The shim isn't in that path and can't change it. See [microsoft/WSL#42578](https://github.com/microsoft/WSL/issues/42578) and [#30](https://github.com/jraylan/wslc-socket/issues/30).
+
 ## Project layout
 
 ```
