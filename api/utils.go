@@ -169,6 +169,23 @@ func str(v any) string {
 	}
 }
 
+// containerRowName returns the container name or ID from a wslc list row.
+func containerRowName(o map[string]any) string {
+	if list, ok := o["Names"].([]any); ok && len(list) > 0 {
+		if n := strings.TrimPrefix(str(list[0]), "/"); n != "" {
+			return n
+		}
+	}
+	for _, key := range []string{"Names", "Name", "ID", "Id"} {
+		if s, ok := o[key].(string); ok {
+			if n := strings.TrimPrefix(s, "/"); n != "" {
+				return n
+			}
+		}
+	}
+	return ""
+}
+
 // spoolTempFile copies r into a temporary file rewound to offset 0. wslc
 // fails with unexpected EOF on larger tar streams when reading stdin from a
 // pipe on Windows; passing an *os.File hands a real file handle to the child.

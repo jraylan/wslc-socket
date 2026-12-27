@@ -32,6 +32,7 @@ type Server struct {
 	engine *gin.Engine
 	Store  *storage.Store
 	WSL    *wslc.WSLContainer
+	reaper *sessionReaper
 
 	versionOnce sync.Once
 	engineVer   string
@@ -77,6 +78,13 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 
 	s.engine.Use(func(c *gin.Context) {
 		writeDefaultHeader(c.Header)
+		if s.reaper != nil {
+			if sid := strings.TrimSpace(c.GetHeader(testcontainersSessionHeader)); sid != "" {
+				if pid, ok := clientPIDFromContext(c.Request.Context()); ok {
+					defer s.reaper.Observe(sid, pid, isResourceCreate(c.Request.Method, c.Request.URL.Path))()
+				}
+			}
+		}
 		c.Next()
 	})
 
@@ -169,12 +177,32 @@ func (s *Server) createApiRouter(major int, minor int) {
 }
 
 func (s *Server) Listen(listener net.Listener) error {
-	return s.engine.RunListener(listener)
+	srv := &http.Server{
+		Handler: s.engine.Handler(),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if pid, ok := clientProcessID(c); ok {
+				return withClientPID(ctx, pid)
+			}
+			return ctx
+		},
+	}
+	return srv.Serve(listener)
 }
 
-// Close releases background resources held by the server, such as active
-// auto-remove watchers.
+// EnableSessionReaper enables cleanup of Testcontainers session resources
+// when their named-pipe client process exits. Call before Listen.
+func (s *Server) EnableSessionReaper() {
+	if s.reaper == nil {
+		s.reaper = newSessionReaper(s.cleanupSession)
+	}
+}
+
+// Close releases background resources held by the server: Testcontainers
+// session watchers and active auto-remove watchers.
 func (s *Server) Close() {
+	if s.reaper != nil {
+		s.reaper.Close()
+	}
 	s.startMu.Lock()
 	s.closed = true
 	s.startMu.Unlock()
