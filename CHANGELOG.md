@@ -5,7 +5,6 @@
 
 ### Features
 
-* add opt-in host-side Testcontainers session reaper (-reap-testcontainers) ([b3d0d63](https://github.com/jraylan/wslc-socket/commit/b3d0d63463e9ed3a5176de74583fe08a5fdd3472))
 * add opt-in Testcontainers session reaper behind -reap-testcontainers ([669a492](https://github.com/jraylan/wslc-socket/commit/669a492d9f46b94d59785d7b8355148a2f348445)), refs [#18](https://github.com/jraylan/wslc-socket/issues/18)
 
 
@@ -19,7 +18,6 @@
 * message-mode named pipe half-close, attach lifecycle, and event-based container wait ([ab4782d](https://github.com/jraylan/wslc-socket/commit/ab4782dcb036f5d81c7b28d6ac723f99dc3d1e0f))
 * never remove a container that is running or restarting by mistake ([b3a1f1c](https://github.com/jraylan/wslc-socket/commit/b3a1f1c4a1993a384bbe3ed47b5f27fcd859749c))
 * normalize Docker schema defaults and tracked HostConfig fields in container inspect ([b4cf604](https://github.com/jraylan/wslc-socket/commit/b4cf60450c3fd1c3e7d2d9beef9447e899d25948)), refs [#28](https://github.com/jraylan/wslc-socket/issues/28)
-* populate container list ImageID/NetworkSettings and support renaming unstarted containers ([999c9f4](https://github.com/jraylan/wslc-socket/commit/999c9f4bec56dd0b26fd190db8c1136acd5f5498))
 * prevent attach hang on open socket and wait via native events ([b2be69a](https://github.com/jraylan/wslc-socket/commit/b2be69a98b41ae57b06f298a8682bae40781d668)), refs [#20](https://github.com/jraylan/wslc-socket/issues/20)
 * real-time HTTP streaming for logs, build, pull/push, and multi-image save ([ad3db51](https://github.com/jraylan/wslc-socket/commit/ad3db51f88da2ea00d0bf198cf6058b636d2c98c))
 * refuse a batch file as the wslc binary ([d15f926](https://github.com/jraylan/wslc-socket/commit/d15f9269bd2b228b89f1156518a0ec52bc1784b8))
@@ -33,13 +31,7 @@
 * support multi-image docker save in GET /images/get ([4afad97](https://github.com/jraylan/wslc-socket/commit/4afad9704c1ddc86971eb3768ec8fe4c62039036)), refs [#27](https://github.com/jraylan/wslc-socket/issues/27)
 * unify container ID registration and handle --rm on fast exit and start failure ([d4e29c5](https://github.com/jraylan/wslc-socket/commit/d4e29c54445cbbadb1266fd795e9e16d8da72644)), refs [#26](https://github.com/jraylan/wslc-socket/issues/26)
 * use message-mode named pipes with CloseWrite and disconnect detection ([3362e79](https://github.com/jraylan/wslc-socket/commit/3362e79400d46723b75a975bc23629cefc771639)), refs [#25](https://github.com/jraylan/wslc-socket/issues/25)
-* validate and forward filters in prune endpoints ([d137888](https://github.com/jraylan/wslc-socket/commit/d137888229264f4378efe131f7104ea392fc8880))
 * validate and forward filters in prune endpoints ([799ccd3](https://github.com/jraylan/wslc-socket/commit/799ccd3577d48fd24ca1108da2337c6b4b15e634)), refs [#23](https://github.com/jraylan/wslc-socket/issues/23)
-
-
-### Reverts
-
-* drop container list and rename changes from this PR ([74b8d72](https://github.com/jraylan/wslc-socket/commit/74b8d728a0641b436fbc7030c2a714953d20e772))
 
 ## [1.2.1](https://github.com/jraylan/wslc-socket/compare/v1.2.0...v1.2.1) (2026-12-13)
 
