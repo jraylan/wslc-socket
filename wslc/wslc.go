@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,6 +39,9 @@ type WSLContainer struct {
 	// (wslc-cli-admin-<user> and wslc-cli-<user>); a service runs elevated
 	// and would otherwise land in the admin one, away from your containers.
 	Session string
+
+	restartMu  sync.Mutex
+	restarting map[string]int // containers with a restart in progress
 }
 
 // globalArgs returns the options that must come before the command group;
@@ -185,10 +189,17 @@ func (w *WSLContainer) ContainerCreate(name, image string, cmd []string, opts ..
 	return w.buildCmd(Container, args...)
 }
 
+// ContainerStart starts a container. Like Docker, starting one that is already
+// running is not an error, so callers may clean up after a failure without
+// destroying a live container.
 func (w *WSLContainer) ContainerStart(name string, opts ...string) (string, error) {
 	args := append([]string{"start"}, opts...)
 	args = append(args, name)
-	return w.buildCmd(Container, args...)
+	out, err := w.buildCmd(Container, args...)
+	if err != nil && w.containerRunning(name) {
+		return "", nil
+	}
+	return out, err
 }
 
 func (w *WSLContainer) ContainerStop(name string, opts ...string) (string, error) {
@@ -197,7 +208,10 @@ func (w *WSLContainer) ContainerStop(name string, opts ...string) (string, error
 	return w.buildCmd(Container, args...)
 }
 
+// ContainerRestart restarts a container. The stop half looks like a normal exit
+// to anyone watching events, so ContainerRemove is refused until it is done.
 func (w *WSLContainer) ContainerRestart(name string, opts ...string) (string, error) {
+	defer w.beginRestart(name)()
 	args := append([]string{"restart"}, opts...)
 	args = append(args, name)
 	return w.buildCmd(Container, args...)
@@ -228,7 +242,12 @@ func (w *WSLContainer) ContainerWait(name string, opts ...string) (string, error
 	return w.buildCmd(Container, args...)
 }
 
+// ContainerRemove removes a container; opts may carry --volumes. It fails while
+// ContainerRestart is running for the same container.
 func (w *WSLContainer) ContainerRemove(name string, force bool, opts ...string) (string, error) {
+	if err := w.checkNotRestarting(name); err != nil {
+		return "", err
+	}
 	args := []string{"rm"}
 	if force {
 		args = append(args, "--force")
