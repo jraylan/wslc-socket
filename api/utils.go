@@ -45,6 +45,12 @@ func writeJSONEvent(w io.Writer, flusher http.Flusher, payload gin.H) {
 	}
 }
 
+func closeWrite(conn net.Conn) {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
 func randomContainerName() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
