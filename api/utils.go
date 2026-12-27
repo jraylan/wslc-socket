@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -23,6 +25,7 @@ import (
 var apiHeader = map[string]string{
 	"Api-Version":         API_VERSION,
 	"Build-Version":       BUILD_VERSION,
+	"Builder-Version":     BUILD_VERSION,
 	"Cache-Control":       CACHE_CONTROL,
 	"Docker-Experimental": DOCKER_EXPERIMENTAL,
 	"Pragma":              PRAGMA,
@@ -32,6 +35,21 @@ var apiHeader = map[string]string{
 func writeDefaultHeader(w func(string, string)) {
 	for k := range apiHeader {
 		w(k, apiHeader[k])
+	}
+}
+
+func writeJSONEvent(w io.Writer, flusher http.Flusher, payload gin.H) {
+	b, _ := json.Marshal(payload)
+	b = append(b, '\n')
+	_, _ = w.Write(b)
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func closeWrite(conn net.Conn) {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
 	}
 }
 
@@ -149,6 +167,29 @@ func str(v any) string {
 		b, _ := json.Marshal(v)
 		return string(b)
 	}
+}
+
+// spoolTempFile copies r into a temporary file rewound to offset 0. wslc
+// fails with unexpected EOF on larger tar streams when reading stdin from a
+// pipe on Windows; passing an *os.File hands a real file handle to the child.
+func spoolTempFile(pattern string, r io.Reader) (*os.File, func(), error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() {
+		f.Close()
+		os.Remove(f.Name())
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return f, cleanup, nil
 }
 
 // lookupContainerName resolves a hex Docker ID to the wslc container name.
