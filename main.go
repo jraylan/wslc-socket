@@ -17,6 +17,7 @@ import (
 	"github.com/Microsoft/go-winio"
 	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wslc-socket/api"
+	"github.com/jraylan/wslc-socket/wslc"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
@@ -227,8 +228,13 @@ func run(ctx context.Context, o options) error {
 	server.WSL.Session = o.session
 	bin := server.WSL.BinaryOrDefault()
 	slog.Info("starting", "version", version, "wslc", bin, "session", o.session)
+	if err := wslc.CheckBinary(bin); err != nil {
+		return err
+	}
 	if resolved, err := exec.LookPath(bin); err != nil {
 		slog.Warn("wslc not found; every container call will fail", "wslc", bin, "err", err)
+	} else if err := wslc.CheckBinary(resolved); err != nil {
+		return err
 	} else {
 		slog.Debug("wslc resolved", "path", resolved)
 	}
