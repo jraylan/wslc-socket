@@ -66,16 +66,16 @@ func (s *Server) containersList(c *gin.Context) {
 
 // containerCreateRequest is the Docker Engine POST /containers/create body.
 type containerCreateRequest struct {
-	Hostname     string              `json:"Hostname,omitempty"`
-	Domainname   string              `json:"Domainname,omitempty"`
-	User         string              `json:"User,omitempty"`
-	Env          []string            `json:"Env,omitempty"`
-	Cmd          []string            `json:"Cmd,omitempty"`
-	Entrypoint   []string            `json:"Entrypoint,omitempty"`
-	Image        string              `json:"Image"`
-	WorkingDir   string              `json:"WorkingDir,omitempty"`
-	Labels       map[string]string   `json:"Labels,omitempty"`
-	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
+	Hostname         string              `json:"Hostname,omitempty"`
+	Domainname       string              `json:"Domainname,omitempty"`
+	User             string              `json:"User,omitempty"`
+	Env              []string            `json:"Env,omitempty"`
+	Cmd              []string            `json:"Cmd,omitempty"`
+	Entrypoint       []string            `json:"Entrypoint,omitempty"`
+	Image            string              `json:"Image"`
+	WorkingDir       string              `json:"WorkingDir,omitempty"`
+	Labels           map[string]string   `json:"Labels,omitempty"`
+	ExposedPorts     map[string]struct{} `json:"ExposedPorts,omitempty"`
 	StopSignal       string              `json:"StopSignal,omitempty"`
 	Healthcheck      *healthConfig       `json:"Healthcheck,omitempty"`
 	HostConfig       *hostConfig         `json:"HostConfig,omitempty"`
@@ -363,6 +363,10 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 		// AutoRemove is handled in wslc-socket after exit and active attach
 		// streams finish so short-lived `docker run --rm` containers do not
 		// disappear before `wslc container logs --follow` reads their output.
+		// The label lets a restarted server find them again.
+		if hc.AutoRemove {
+			opts = append(opts, "--label", autoRemoveLabel+"=true")
+		}
 		if hc.Privileged {
 			slog.Debug("wslc container create has no --privileged; ignoring", "image", req.Image)
 		}
@@ -568,6 +572,7 @@ type containerMeta struct {
 	tmpfs           map[string]string
 	attaching       int
 	attachDone      chan struct{}
+	watching        bool // a removeOnExit goroutine is following it
 }
 
 func (s *Server) setContainerMeta(name string, hc *hostConfig) {
@@ -704,56 +709,21 @@ func (s *Server) containerStart(c *gin.Context) {
 		// Mirror dockerd: an AutoRemove (--rm) container that fails to start
 		// is removed immediately so `docker run --rm` (waiting on condition=removed)
 		// unblocks and prints the runtime error instead of hanging in "created".
+		// Without --force, so that a container which is up after all survives.
 		if autoRm {
-			_, _ = s.WSL.ContainerRemove(name, true, "--volumes")
-			s.forgetContainer(name)
+			if _, rmErr := s.WSL.ContainerRemove(name, false, "--volumes"); rmErr != nil {
+				slog.Debug("could not remove a --rm container that failed to start", "container", name, "err", rmErr)
+			} else {
+				s.forgetContainer(name)
+			}
 		}
 		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	if autoRm {
-		s.startMu.Lock()
-		if !s.closed {
-			s.bgWG.Add(1)
-			go s.removeOnExit(name, m)
-		}
-		s.startMu.Unlock()
+		s.watchAutoRemove(name, m)
 	}
 	c.Status(http.StatusNoContent)
-}
-
-func (s *Server) removeOnExit(name string, m *containerMeta) {
-	defer s.bgWG.Done()
-	out, err := s.WSL.ContainerInspect(name)
-	if err != nil {
-		return
-	}
-	obj, err := parseJSON(out)
-	if err != nil {
-		return
-	}
-	state, _ := obj["State"].(map[string]any)
-	if st := strings.ToLower(str(state["Status"])); st != "exited" && st != "dead" {
-		_, _, destroyed, _, errMsg := s.waitContainerEvents(s.ctx, str(obj["Id"]), name, eventSince(state, obj), false, nil)
-		if destroyed || errMsg != "" || s.ctx.Err() != nil {
-			if destroyed {
-				s.forgetContainer(name)
-			}
-			return
-		}
-	}
-	if !s.waitAttachDone(s.ctx, m) {
-		return
-	}
-	s.startMu.Lock()
-	if s.meta[name] != m {
-		s.startMu.Unlock()
-		return
-	}
-	delete(s.meta, name)
-	s.startMu.Unlock()
-	_, _ = s.WSL.ContainerRemove(name, true, "--volumes")
-	s.Store.Forget(common.Sha256Hex(name))
 }
 
 func (s *Server) containerStop(c *gin.Context) {
@@ -782,6 +752,13 @@ func (s *Server) containerRestart(c *gin.Context) {
 	if _, err := s.WSL.ContainerRestart(name); err != nil {
 		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
+	}
+	// A restart also starts a container that wasn't running.
+	s.startMu.Lock()
+	m := s.meta[name]
+	s.startMu.Unlock()
+	if m != nil && m.autoRemove {
+		s.watchAutoRemove(name, m)
 	}
 	c.Status(http.StatusNoContent)
 }

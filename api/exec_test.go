@@ -372,8 +372,8 @@ func TestContainerStartAutoRemoveCleansUpOnFailure(t *testing.T) {
 	if w := do(s, http.MethodPost, "/v1.57/containers/rmfail/start", ""); w.Code != http.StatusInternalServerError {
 		t.Fatalf("start = %d, want 500", w.Code)
 	}
-	if got := rec.Last(); !slices.Equal(got, []string{"container", "rm", "--force", "--volumes", "rmfail"}) {
-		t.Errorf("last call = %q, want forced rm --volumes of AutoRemove container", got)
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "rm", "--volumes", "rmfail"}) {
+		t.Errorf("last call = %q, want rm --volumes of AutoRemove container", got)
 	}
 	if len(s.meta) != 0 {
 		t.Errorf("meta after failed --rm start = %v, want empty", s.meta)
@@ -443,7 +443,7 @@ func TestAutoRemoveWaitsForAttachBeforeRemoving(t *testing.T) {
 			if len(call) >= 2 && call[0] == "container" && call[1] == "logs" {
 				logsIdx = i
 			}
-			if slices.Equal(call, []string{"container", "rm", "--force", "--volumes", "fast"}) {
+			if slices.Equal(call, []string{"container", "rm", "--volumes", "fast"}) {
 				rmIdx = i
 			}
 		}
@@ -453,7 +453,7 @@ func TestAutoRemoveWaitsForAttachBeforeRemoving(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if logsIdx < 0 || rmIdx < 0 || rmIdx < logsIdx {
-		t.Fatalf("expected logs before rm --force --volumes; calls=%q", rec.Calls())
+		t.Fatalf("expected logs before rm --volumes; calls=%q", rec.Calls())
 	}
 }
 

@@ -220,6 +220,7 @@ func run(ctx context.Context, o options) error {
 	api.Build = buildInfo()
 	server := api.CreateServer(o.wsl)
 	defer server.Close()
+	server.EnableAutoRemoveResume()
 	if o.reapTestcontainers {
 		server.EnableSessionReaper()
 	}

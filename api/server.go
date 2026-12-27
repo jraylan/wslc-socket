@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wslc-socket/storage"
@@ -44,6 +45,11 @@ type Server struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	bgWG      sync.WaitGroup
+
+	autoRemoveRetry time.Duration // first pause before looking again
+	resumeMu        sync.Mutex
+	resumePending   bool // leftovers of an earlier run still to be picked up
+	resumeNext      time.Time
 }
 
 // engineVersion is the version of wslc on this machine (what `wsl --version`
@@ -74,10 +80,13 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 		WSL:    wslc.NewWSLContainer(wslBin),
 		ctx:    ctx,
 		cancel: cancel,
+
+		autoRemoveRetry: autoRemoveRetryMin,
 	}
 
 	s.engine.Use(func(c *gin.Context) {
 		writeDefaultHeader(c.Header)
+		s.resumeAutoRemove(c.Request.URL.Path)
 		if s.reaper != nil {
 			if sid := strings.TrimSpace(c.GetHeader(testcontainersSessionHeader)); sid != "" {
 				if pid, ok := clientPIDFromContext(c.Request.Context()); ok {

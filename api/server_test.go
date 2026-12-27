@@ -281,7 +281,7 @@ func TestContainersCreate(t *testing.T) {
 	if resp["Id"] != common.Sha256Hex("web") {
 		t.Errorf("Id = %v", resp["Id"])
 	}
-	want := []string{"container", "create", "--name", "web", "nginx", "nginx", "-g", "daemon off;"}
+	want := []string{"container", "create", "--name", "web", "--label", autoRemoveLabel + "=true", "nginx", "nginx", "-g", "daemon off;"}
 	if got := rec.Last(); !slices.Equal(got, want) {
 		t.Errorf("wslc args\n got: %q\nwant: %q", got, want)
 	}
