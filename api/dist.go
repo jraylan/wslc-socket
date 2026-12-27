@@ -1,10 +1,11 @@
 package api
 
 import (
+	"bufio"
 	"encoding/json"
+	"maps"
 	"net/http"
-	"sort"
-	"strings"
+	"slices"
 
 	"github.com/gin-gonic/gin"
 )
@@ -20,6 +21,20 @@ func (s *Server) distributionInspectByName(c *gin.Context, name string) {
 	} else {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 	}
+}
+
+func appendMapQueryFlags(opts []string, raw, flag string) ([]string, error) {
+	if raw == "" {
+		return opts, nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, err
+	}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		opts = append(opts, flag, k+"="+m[k])
+	}
+	return opts, nil
 }
 
 func (s *Server) build(c *gin.Context) {
@@ -39,65 +54,68 @@ func (s *Server) build(c *gin.Context) {
 	if target := c.Query("target"); target != "" {
 		opts = append(opts, "--target", target)
 	}
-	if nc := c.Query("nocache"); nc == "1" || nc == "true" {
+	if isTruthy(c.Query("nocache")) {
 		opts = append(opts, "--no-cache")
 	}
 	if pull := c.Query("pull"); pull != "" && pull != "0" && pull != "false" {
 		opts = append(opts, "--pull")
 	}
-	if raw := c.Query("buildargs"); raw != "" {
-		var args map[string]string
-		if err := json.Unmarshal([]byte(raw), &args); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-			return
-		}
-		keys := make([]string, 0, len(args))
-		for k := range args {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			opts = append(opts, "--build-arg", k+"="+args[k])
-		}
+	var err error
+	if opts, err = appendMapQueryFlags(opts, c.Query("buildargs"), "--build-arg"); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
 	}
-	if raw := c.Query("labels"); raw != "" {
-		var labels map[string]string
-		if err := json.Unmarshal([]byte(raw), &labels); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-			return
+	if opts, err = appendMapQueryFlags(opts, c.Query("labels"), "--label"); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+
+	spool, cleanup, err := spoolTempFile("wslc-build-*.tar", c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	defer cleanup()
+
+	args := append([]string{"image", "build", "--progress", "plain"}, opts...)
+	args = append(args, "-")
+	cmd := s.WSL.CommandContext(c.Request.Context(), args...)
+	cmd.Stdin = spool
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+
+	c.Header("Content-Type", "application/json")
+	c.Status(http.StatusOK)
+	c.Writer.WriteHeaderNow()
+	flusher, _ := c.Writer.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	reader := bufio.NewReader(stdoutPipe)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if line != "" {
+			writeJSONEvent(c.Writer, flusher, gin.H{"stream": line})
 		}
-		keys := make([]string, 0, len(labels))
-		for k := range labels {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			opts = append(opts, "--label", k+"="+labels[k])
+		if readErr != nil {
+			break
 		}
 	}
 
-	out, err := s.WSL.ImageBuildStdin(c.Request.Body, opts...)
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
-	flusher, _ := c.Writer.(http.Flusher)
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		b, _ := json.Marshal(gin.H{"stream": line + "\n"})
-		b = append(b, '\n')
-		c.Writer.Write(b)
-	}
-	if err != nil {
-		b, _ := json.Marshal(gin.H{
-			"errorDetail": gin.H{"message": err.Error()},
-			"error":       err.Error(),
+	if waitErr := cmd.Wait(); waitErr != nil && c.Request.Context().Err() == nil {
+		writeJSONEvent(c.Writer, flusher, gin.H{
+			"errorDetail": gin.H{"message": waitErr.Error()},
+			"error":       waitErr.Error(),
 		})
-		b = append(b, '\n')
-		c.Writer.Write(b)
-	}
-	if flusher != nil {
-		flusher.Flush()
 	}
 }
 

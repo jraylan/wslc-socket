@@ -116,8 +116,8 @@ func TestCommandLines(t *testing.T) {
 			return w.ImageRemove("alpine", true)
 		}, []string{"image", "rm", "--force", "alpine"}},
 		{"ImageSave", func(w *WSLContainer) (string, error) {
-			return w.ImageSave("alpine", "a.tar")
-		}, []string{"image", "save", "--output", "a.tar", "alpine"}},
+			return w.ImageSave("a.tar", "alpine", "busybox")
+		}, []string{"image", "save", "--output", "a.tar", "alpine", "busybox"}},
 		{"ImageLoad", func(w *WSLContainer) (string, error) {
 			return w.ImageLoad("a.tar")
 		}, []string{"image", "load", "--input", "a.tar"}},

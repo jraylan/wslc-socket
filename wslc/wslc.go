@@ -9,12 +9,14 @@ package wslc
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,6 +40,9 @@ type WSLContainer struct {
 	// (wslc-cli-admin-<user> and wslc-cli-<user>); a service runs elevated
 	// and would otherwise land in the admin one, away from your containers.
 	Session string
+
+	restartMu  sync.Mutex
+	restarting map[string]int // containers with a restart in progress
 }
 
 // globalArgs returns the options that must come before the command group;
@@ -126,6 +131,13 @@ func (w *WSLContainer) Command(args ...string) *exec.Cmd {
 	return exec.Command(w.BinaryOrDefault(), full...)
 }
 
+// CommandContext is like Command but kills the process if ctx becomes done.
+func (w *WSLContainer) CommandContext(ctx context.Context, args ...string) *exec.Cmd {
+	full := append(w.globalArgs(), args...)
+	slog.Debug("wslc stream", "args", RedactArgs(full))
+	return exec.CommandContext(ctx, w.BinaryOrDefault(), full...)
+}
+
 func exitCode(err error) int {
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
@@ -185,10 +197,17 @@ func (w *WSLContainer) ContainerCreate(name, image string, cmd []string, opts ..
 	return w.buildCmd(Container, args...)
 }
 
+// ContainerStart starts a container. Like Docker, starting one that is already
+// running is not an error, so callers may clean up after a failure without
+// destroying a live container.
 func (w *WSLContainer) ContainerStart(name string, opts ...string) (string, error) {
 	args := append([]string{"start"}, opts...)
 	args = append(args, name)
-	return w.buildCmd(Container, args...)
+	out, err := w.buildCmd(Container, args...)
+	if err != nil && w.containerRunning(name) {
+		return "", nil
+	}
+	return out, err
 }
 
 func (w *WSLContainer) ContainerStop(name string, opts ...string) (string, error) {
@@ -197,7 +216,10 @@ func (w *WSLContainer) ContainerStop(name string, opts ...string) (string, error
 	return w.buildCmd(Container, args...)
 }
 
+// ContainerRestart restarts a container. The stop half looks like a normal exit
+// to anyone watching events, so ContainerRemove is refused until it is done.
 func (w *WSLContainer) ContainerRestart(name string, opts ...string) (string, error) {
+	defer w.beginRestart(name)()
 	args := append([]string{"restart"}, opts...)
 	args = append(args, name)
 	return w.buildCmd(Container, args...)
@@ -228,7 +250,12 @@ func (w *WSLContainer) ContainerWait(name string, opts ...string) (string, error
 	return w.buildCmd(Container, args...)
 }
 
+// ContainerRemove removes a container; opts may carry --volumes. It fails while
+// ContainerRestart is running for the same container.
 func (w *WSLContainer) ContainerRemove(name string, force bool, opts ...string) (string, error) {
+	if err := w.checkNotRestarting(name); err != nil {
+		return "", err
+	}
 	args := []string{"rm"}
 	if force {
 		args = append(args, "--force")
@@ -403,13 +430,6 @@ func (w *WSLContainer) ImagePull(name string, opts ...string) (string, error) {
 	return w.buildCmd(Image, args...)
 }
 
-// ImagePush pushes an image to a registry; opts may carry --all-tags, --quiet.
-func (w *WSLContainer) ImagePush(name string, opts ...string) (string, error) {
-	args := append([]string{"push"}, opts...)
-	args = append(args, name)
-	return w.buildCmd(Image, args...)
-}
-
 // ImageTag tags a source image as a new reference.
 func (w *WSLContainer) ImageTag(src, dst string) (string, error) {
 	return w.buildCmd(Image, "tag", src, dst)
@@ -441,9 +461,10 @@ func (w *WSLContainer) ImageHistory(name string) (string, error) {
 	return w.buildCmd(Image, "history", name)
 }
 
-// ImageSave saves an image as a tarball.
-func (w *WSLContainer) ImageSave(name, outFile string) (string, error) {
-	return w.buildCmd(Image, "save", "--output", outFile, name)
+// ImageSave saves one or more images into a tarball.
+func (w *WSLContainer) ImageSave(outFile string, names ...string) (string, error) {
+	args := append([]string{"save", "--output", outFile}, names...)
+	return w.buildCmd(Image, args...)
 }
 
 // ImageLoad loads an image from a tarball.

@@ -36,6 +36,14 @@ type Server struct {
 
 	versionOnce sync.Once
 	engineVer   string
+
+	startMu   sync.Mutex
+	startWait map[string][]chan bool
+	meta      map[string]*containerMeta
+	closed    bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	bgWG      sync.WaitGroup
 }
 
 // engineVersion is the version of wslc on this machine (what `wsl --version`
@@ -59,10 +67,13 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 		slog.Error("panic in handler", "path", c.Request.URL.Path, "panic", err, "stack", string(debug.Stack()))
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"message": ERROR_500})
 	}))
+	ctx, cancel := context.WithCancel(context.Background())
 	s = &Server{
 		engine: engine,
 		Store:  storage.NewStore(),
 		WSL:    wslc.NewWSLContainer(wslBin),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 
 	s.engine.Use(func(c *gin.Context) {
@@ -101,7 +112,7 @@ func (s *Server) createApiRouter(major int, minor int) {
 	r.GET("/info", s.info)
 	r.GET("/events", s.events)
 	r.GET("/system/df", s.systemDf)
-	r.POST("/system/prune", s.systemPrune)
+	r.POST("/system/prune", checkPruneFilters, s.systemPrune)
 
 	r.GET("/images/json", s.imagesList)
 	r.POST("/images/create", s.imagesCreate)
@@ -114,7 +125,7 @@ func (s *Server) createApiRouter(major int, minor int) {
 	r.POST("/images/load", s.imageLoad)
 	r.GET("/images/:name/get", s.imageGet)
 	r.GET("/images/get", s.imagesGetAll)
-	r.POST("/images/prune", s.imagePrune)
+	r.POST("/images/prune", checkPruneFilters, s.imagePrune)
 
 	r.GET("/containers/json", s.containersList)
 	r.POST("/containers/create", s.containersCreate)
@@ -139,7 +150,7 @@ func (s *Server) createApiRouter(major int, minor int) {
 	r.GET("/containers/:id/archive", s.containerArchiveGet)
 	r.PUT("/containers/:id/archive", s.containerArchivePut)
 	r.DELETE("/containers/:id", s.containerDelete)
-	r.POST("/containers/prune", s.containersPrune)
+	r.POST("/containers/prune", checkPruneFilters, s.containersPrune)
 
 	r.POST("/exec/:id/start", s.execStart)
 	r.POST("/exec/:id/resize", s.execResize)
@@ -149,7 +160,7 @@ func (s *Server) createApiRouter(major int, minor int) {
 	r.POST("/volumes/create", s.volumeCreate)
 	r.GET("/volumes/:name", s.volumeInspect)
 	r.DELETE("/volumes/:name", s.volumeDelete)
-	r.POST("/volumes/prune", s.volumesPrune)
+	r.POST("/volumes/prune", checkPruneFilters, s.volumesPrune)
 
 	r.GET("/networks", s.networksList)
 	r.GET("/networks/:id", s.networkInspect)
@@ -157,7 +168,7 @@ func (s *Server) createApiRouter(major int, minor int) {
 	r.DELETE("/networks/:id", s.networkDelete)
 	r.POST("/networks/:id/connect", s.networkConnect)
 	r.POST("/networks/:id/disconnect", s.networkDisconnect)
-	r.POST("/networks/prune", s.networksPrune)
+	r.POST("/networks/prune", checkPruneFilters, s.networksPrune)
 
 	r.GET("/distribution/:name/json", s.distributionInspect)
 	r.POST("/build", s.build)
@@ -186,12 +197,17 @@ func (s *Server) EnableSessionReaper() {
 	}
 }
 
-// Close releases background resources held by the server, such as active
-// Testcontainers session watchers.
+// Close releases background resources held by the server: Testcontainers
+// session watchers and active auto-remove watchers.
 func (s *Server) Close() {
 	if s.reaper != nil {
 		s.reaper.Close()
 	}
+	s.startMu.Lock()
+	s.closed = true
+	s.startMu.Unlock()
+	s.cancel()
+	s.bgWG.Wait()
 }
 
 // handleNoRoute dispatches versioned routes whose entity name contains slashes

@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -191,6 +193,280 @@ func TestExecInspectAndResizeUnknown(t *testing.T) {
 	got := decode[map[string]any](t, do(s, http.MethodGet, "/v1.54/exec/"+execID+"/json", ""))
 	if pc := got["ProcessConfig"].(map[string]any); pc["entrypoint"] != "sh" {
 		t.Errorf("ProcessConfig = %v", pc)
+	}
+}
+
+// docker run --rm attaches before the container exits and keeps the hijacked
+// socket open while waiting for the server to finish; attach must close the
+// connection once the wslc child exits rather than waiting on client stdin.
+func TestContainerAttachDoesNotHangOnOpenSocket(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "hello\n", Stderr: "warn\n", SkipStdin: true})
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+
+	all, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("attach hung or failed: %v", err)
+	}
+	head, body, ok := bytes.Cut(all, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("no header terminator in %q", all)
+	}
+	if !bytes.HasPrefix(head, []byte("HTTP/1.1 101")) || !bytes.Contains(head, []byte(multiplexedStream)) {
+		t.Errorf("response head = %q", head)
+	}
+	o, e := readFrames(t, body)
+	if o != "hello\n" || e != "warn\n" {
+		t.Errorf("stdout=%q stderr=%q, want hello and warn", o, e)
+	}
+}
+
+// Over TCP, `docker run` without -i half-closes its write side right after
+// attach; the server must keep streaming output until the container exits.
+func TestContainerAttachPreservesCloseWriteWithoutStdin(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
+			"container attach":  {Stdout: "hi\n", Stderr: "err\n", SkipStdin: true},
+		},
+	})
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	all, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read after CloseWrite: %v", err)
+	}
+	_, body, ok := bytes.Cut(all, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("no header terminator in %q", all)
+	}
+	o, e := readFrames(t, body)
+	if o != "hi\n" || e != "err\n" {
+		t.Errorf("stdout=%q stderr=%q, want hi\\n and err\\n", o, e)
+	}
+}
+
+func TestContainerAttachPreservesCloseWriteWithStdin(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
+			"container attach":  {Stdout: "pong\n"},
+		},
+	})
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdin=1&stdout=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nping\n")
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	all, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read after CloseWrite: %v", err)
+	}
+	_, body, ok := bytes.Cut(all, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("no header terminator in %q", all)
+	}
+	o, _ := readFrames(t, body)
+	if o != "pong\n" {
+		t.Errorf("stdout = %q, want pong\\n", o)
+	}
+	if got := string(rec.LastStdin()); got != "ping\n" {
+		t.Errorf("stdin = %q, want ping\\n", got)
+	}
+}
+
+func TestContainerAttachExitsOnFailedStart(t *testing.T) {
+	realID := strings.Repeat("b", 64)
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container create":  {Stdout: realID + "\n"},
+			"container inspect": {Stdout: `[{"State":{"Status":"created"}}]`},
+			"container start":   {Stderr: "stat /bin/sh: no such file or directory", ExitCode: 1},
+		},
+	})
+	cw := do(s, http.MethodPost, "/v1.57/containers/create?name=bad", `{"Image":"alpine"}`)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", cw.Code, cw.Body)
+	}
+	createID := decode[map[string]any](t, cw)["Id"].(string)
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	// Attach by createID (resolves to 64-hex realID), start by container name ("bad").
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/"+createID+"/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+
+	// Read the 101 header so we know watchStart is registered, then trigger a failed start.
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	if err != nil || !bytes.Contains(buf[:n], []byte("101 UPGRADED")) {
+		t.Fatalf("attach header = %q, err = %v", buf[:n], err)
+	}
+	if w := do(s, http.MethodPost, "/v1.57/containers/bad/start", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("start status = %d, want 500", w.Code)
+	}
+	rest, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("attach hung after failed start: %v", err)
+	}
+	if len(rest) != 0 {
+		t.Errorf("unexpected attach body after failed start: %q", rest)
+	}
+	for _, call := range rec.Calls() {
+		if len(call) >= 2 && call[0] == "container" && call[1] == "logs" {
+			t.Errorf("container logs must not run after failed start: %q", call)
+		}
+	}
+}
+
+func TestContainerStartAutoRemoveCleansUpOnFailure(t *testing.T) {
+	realID := strings.Repeat("c", 64)
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container create": {Stdout: realID + "\n"},
+			"container start":  {Stderr: "stat /bin/sh: no such file or directory", ExitCode: 1},
+			"container rm":     {},
+		},
+	})
+	w := do(s, http.MethodPost, "/v1.57/containers/create?name=rmfail", `{"Image":"alpine","HostConfig":{"AutoRemove":true}}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", w.Code, w.Body)
+	}
+	// Start by container name even though wslc create returned a 64-hex ID.
+	if w := do(s, http.MethodPost, "/v1.57/containers/rmfail/start", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("start = %d, want 500", w.Code)
+	}
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "rm", "--force", "--volumes", "rmfail"}) {
+		t.Errorf("last call = %q, want forced rm --volumes of AutoRemove container", got)
+	}
+	if len(s.meta) != 0 {
+		t.Errorf("meta after failed --rm start = %v, want empty", s.meta)
+	}
+}
+
+// Fast-exiting `docker run --rm` containers must not be removed until the
+// attached `logs --follow` stream finishes reading their output.
+func TestAutoRemoveWaitsForAttachBeforeRemoving(t *testing.T) {
+	realID := strings.Repeat("e", 64)
+	dieEvt := `{"Action":"die","timeNano":2000000000,"Actor":{"ID":"` + realID + `","Attributes":{"name":"fast","exitCode":"0"}}}` + "\n"
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container create":  {Stdout: realID + "\n"},
+			"container inspect": {Stdout: `[{"Id":"` + realID + `","Name":"/fast","Created":"1970-01-01T00:00:01Z","State":{"Status":"created","Running":false}}]`},
+			"container start":   {},
+			"events":            {Stdout: dieEvt},
+			"container logs":    {Delay: 120 * time.Millisecond, Stdout: "hi\n", SkipStdin: true},
+			"container rm":      {},
+		},
+	})
+	cw := do(s, http.MethodPost, "/v1.57/containers/create?name=fast", `{"Image":"alpine","HostConfig":{"AutoRemove":true}}`)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", cw.Code, cw.Body)
+	}
+	createID := decode[map[string]any](t, cw)["Id"].(string)
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/"+createID+"/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(statusLine, "HTTP/1.1 101") {
+		t.Fatalf("status = %q, err = %v", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if w := do(s, http.MethodPost, "/v1.57/containers/"+createID+"/start", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("start = %d: %s", w.Code, w.Body)
+	}
+	body, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("read attach body: %v", err)
+	}
+	if o, _ := readFrames(t, body); o != "hi\n" {
+		t.Errorf("stdout = %q, want hi\\n", o)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var logsIdx, rmIdx = -1, -1
+	for time.Now().Before(deadline) {
+		logsIdx, rmIdx = -1, -1
+		for i, call := range rec.Calls() {
+			if len(call) >= 2 && call[0] == "container" && call[1] == "logs" {
+				logsIdx = i
+			}
+			if slices.Equal(call, []string{"container", "rm", "--force", "--volumes", "fast"}) {
+				rmIdx = i
+			}
+		}
+		if rmIdx >= 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if logsIdx < 0 || rmIdx < 0 || rmIdx < logsIdx {
+		t.Fatalf("expected logs before rm --force --volumes; calls=%q", rec.Calls())
+	}
+}
+
+func TestAwaitStartFastFailureBeforeInspect(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stderr: "WSLC_E_CONTAINER_NOT_FOUND", ExitCode: 1})
+	ch := make(chan bool, 1)
+	ch <- false
+	waited, started := s.awaitStart(context.Background(), "gone", ch)
+	if !waited || started {
+		t.Errorf("awaitStart = (%v, %v), want (true, false)", waited, started)
+	}
+	if calls := rec.Calls(); len(calls) != 0 {
+		t.Errorf("unexpected wslc calls when startCh already signaled failure: %q", calls)
 	}
 }
 
