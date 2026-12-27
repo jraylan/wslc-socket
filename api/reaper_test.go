@@ -19,6 +19,7 @@ func TestSessionReaperLifecycleAndErrors(t *testing.T) {
 	cleaned := make(chan string, 4)
 
 	r := newSessionReaper(func(sid string) { cleaned <- sid })
+	r.grace = 0
 	defer r.Close()
 	r.watchProcess = func(pid uint32, fn func(bool)) error {
 		switch pid {
@@ -72,6 +73,7 @@ func TestSessionReaperOptInAndInFlightCreate(t *testing.T) {
 	cleaned := make(chan string, 1)
 	var exitFn func(bool)
 	r := newSessionReaper(func(sid string) { cleaned <- sid })
+	r.grace = 0
 	defer r.Close()
 	r.watchProcess = func(_ uint32, fn func(bool)) error {
 		exitFn = fn
@@ -92,7 +94,7 @@ func TestSessionReaperOptInAndInFlightCreate(t *testing.T) {
 		if sid != "sid-slow" {
 			t.Fatalf("cleaned = %q, want sid-slow", sid)
 		}
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("cleanup did not run when in-flight create released")
 	}
 
@@ -127,6 +129,7 @@ func TestSessionReaperOptInAndInFlightCreate(t *testing.T) {
 		httpExit = fn
 		return nil
 	}
+	s.reaper.grace = 0
 	s.reaper.cleanup = func(sid string) { httpCleaned <- sid }
 
 	req := httptest.NewRequest(http.MethodPost, "/v1.54/containers/create", strings.NewReader(`{"Image":"alpine"}`))
@@ -172,5 +175,42 @@ func TestCleanupSessionDeletesOnlyExactLabelMatches(t *testing.T) {
 		if !slices.Equal(calls[i], want[i]) {
 			t.Errorf("call[%d] = %q, want %q", i, calls[i], want[i])
 		}
+	}
+}
+
+func TestSessionReaperGracePeriod(t *testing.T) {
+	cleaned := make(chan string, 4)
+	exits := map[uint32]func(bool){}
+	r := newSessionReaper(func(sid string) { cleaned <- sid })
+	r.grace = 300 * time.Millisecond
+	r.watchProcess = func(pid uint32, fn func(bool)) error { exits[pid] = fn; return nil }
+
+	// A second client connects while the first one's grace period runs.
+	r.Observe("sid", 1, false)()
+	exits[1](true)
+	r.Observe("sid", 2, false)()
+	select {
+	case <-cleaned:
+		t.Fatal("cleaned up although another client had connected")
+	case <-time.After(2 * r.grace):
+	}
+	exits[2](true)
+	select {
+	case <-cleaned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no cleanup after the last client left")
+	}
+
+	// Close doesn't sit out the grace period and doesn't clean up either.
+	r.grace = time.Minute
+	r.Observe("late", 3, false)()
+	exits[3](true)
+	began := time.Now()
+	r.Close()
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("Close took %v", took)
+	}
+	if len(cleaned) != 0 {
+		t.Error("cleaned up while closing")
 	}
 }

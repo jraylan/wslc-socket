@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jraylan/wslc-socket/common"
 )
@@ -33,7 +34,12 @@ type sessionState struct {
 	pids     map[uint32]struct{}
 	inFlight int
 	exited   bool
+	cleanups int // cleanups scheduled so far; only the latest one may run
 }
+
+// sessionGracePeriod is how long a session may be without a client before its
+// resources go. Ryuk waits the same time for another client to connect.
+const sessionGracePeriod = 10 * time.Second
 
 // sessionReaper tracks Testcontainers sessions (x-tc-sid) by named-pipe client
 // PID and removes only resources carrying that exact sessionId label once all
@@ -45,6 +51,8 @@ type sessionReaper struct {
 	waiter       *processWaiter
 	watchProcess func(pid uint32, onDone func(exited bool)) error
 	cleanup      func(sessionID string)
+	grace        time.Duration
+	stop         chan struct{}
 	stopOnce     sync.Once
 	wg           sync.WaitGroup
 }
@@ -56,6 +64,8 @@ func newSessionReaper(cleanup func(sessionID string)) *sessionReaper {
 		waiter:       w,
 		watchProcess: w.Watch,
 		cleanup:      cleanup,
+		grace:        sessionGracePeriod,
+		stop:         make(chan struct{}),
 	}
 }
 
@@ -64,6 +74,7 @@ func (r *sessionReaper) Close() {
 		r.mu.Lock()
 		r.closed = true
 		r.mu.Unlock()
+		close(r.stop)
 		r.waiter.SignalStop()
 		r.wg.Wait()
 		r.waiter.Destroy()
@@ -153,17 +164,39 @@ func (r *sessionReaper) finishSession(sessionID string, exitedPID uint32, endCre
 			st.exited = true
 		}
 	}
-	idle := st.inFlight == 0 && len(st.pids) == 0
-	shouldClean := idle && st.exited && !r.closed
-	if idle {
-		delete(r.sessions, sessionID)
+	defer r.mu.Unlock()
+	if st.inFlight > 0 || len(st.pids) > 0 {
+		return
 	}
+	if !st.exited || r.closed {
+		delete(r.sessions, sessionID)
+		return
+	}
+	// Another process of the same session may be about to connect.
+	st.cleanups++
+	r.wg.Add(1)
+	go r.cleanupAfterGrace(sessionID, st, st.cleanups)
+}
+
+// cleanupAfterGrace removes the session's resources unless a client came back
+// in the meantime. If that client has left again, a later cleanup takes over.
+func (r *sessionReaper) cleanupAfterGrace(sessionID string, st *sessionState, n int) {
+	defer r.wg.Done()
+	select {
+	case <-r.stop:
+		return
+	case <-time.After(r.grace):
+	}
+	r.mu.Lock()
+	if r.closed || r.sessions[sessionID] != st || st.cleanups != n || st.inFlight > 0 || len(st.pids) > 0 {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.sessions, sessionID)
 	r.mu.Unlock()
 
-	if shouldClean {
-		slog.Info("cleaning up testcontainers session", "session_id", sessionID)
-		r.cleanup(sessionID)
-	}
+	slog.Info("cleaning up testcontainers session", "session_id", sessionID)
+	r.cleanup(sessionID)
 }
 
 // cleanupSession removes only containers, networks, and volumes carrying the

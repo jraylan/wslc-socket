@@ -36,7 +36,7 @@ wslc-socket.exe [-addr <endpoint>] [-linux-engine] [-wsl <path>] [-reap-testcont
 | `-addr` | `\\.\pipe\docker_engine` | Where to listen. Accepts a named pipe (`\\.\pipe\name` or `npipe:////./pipe/name`), `tcp://host:port`, or a bare `host:port`. |
 | `-linux-engine` | off | Also listen on `\\.\pipe\dockerDesktopLinuxEngine`, the pipe Docker Desktop's Linux context uses. |
 | `-wsl` | `wslc.exe` | Path to the `wslc` executable. |
-| `-reap-testcontainers` | off | Track Testcontainers sessions (`x-tc-sid`) by named-pipe client PID and remove containers, networks, and volumes matching that exact `org.testcontainers.sessionId` label when the client process exits. |
+| `-reap-testcontainers` | off | Track Testcontainers sessions (`x-tc-sid`) by named-pipe client PID and remove containers, networks, and volumes matching that exact `org.testcontainers.sessionId` label once the session has had no client process for 10 seconds. Named pipe clients only. Set `TESTCONTAINERS_RYUK_DISABLED=true` for Testcontainers. |
 | `-debug` | off | Log every request and every `wslc` call (arguments, duration, stderr on failure), plus gin's route table. `--env` values are masked as `KEY=***`. Without it the shim logs startup, the listen addresses and requests that fail with a 5xx. |
 | `-version` | | Print the build version and exit. |
 
