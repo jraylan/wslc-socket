@@ -248,7 +248,7 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 				}
 			case "CMD":
 				if len(hc.Test) > 1 {
-					opts = append(opts, "--health-cmd", strings.Join(hc.Test[1:], " "))
+					opts = append(opts, "--health-cmd", shellJoin(hc.Test[1:]))
 				}
 			default:
 				opts = append(opts, "--health-cmd", strings.Join(hc.Test, " "))
@@ -278,21 +278,14 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 			if strings.ContainsAny(src, "/\\") || (len(src) >= 2 && src[1] == ':') {
 				mountType = "bind"
 			}
-			spec := "type=" + mountType + ",source=" + src + ",target=" + dst
-			if slices.Contains(strings.Split(mode, ","), "ro") {
-				spec += ",readonly"
-			}
-			opts = append(opts, "--mount", spec)
+			readOnly := slices.Contains(strings.Split(mode, ","), "ro")
+			opts = append(opts, "--mount", mountArg(mountType, src, dst, readOnly))
 		}
 		for _, m := range hc.Mounts {
 			if m.Type == "bind" && (m.Source == "/var/run/docker.sock" || strings.HasSuffix(m.Source, ".sock")) {
 				continue
 			}
-			spec := "type=" + m.Type + ",source=" + m.Source + ",target=" + m.Target
-			if m.ReadOnly {
-				spec += ",readonly"
-			}
-			opts = append(opts, "--mount", spec)
+			opts = append(opts, "--mount", mountArg(m.Type, m.Source, m.Target, m.ReadOnly))
 		}
 		if len(hc.PortBindings) > 0 {
 			ports := make([]string, 0, len(hc.PortBindings))

@@ -16,6 +16,11 @@ func TestNamesThatLookLikeOptionsAreRejected(t *testing.T) {
 		{"GET", "/images/--output=C:/x/y/get", ""}, // routed by handleNoRoute
 		{"GET", "/images//-x/json", ""},
 		{"DELETE", "/images/--force", ""},
+		{"DELETE", "/images/%20--force", ""},
+		{"GET", "/images/get?names=%09--output%3Dx", ""},
+		{"DELETE", "/containers/%C2%A0--force", ""},
+		{"POST", "/volumes/create", `{"Name":" --driver"}`},
+		{"POST", "/networks/web/connect", `{"Container":"\u200b--ip"}`},
 		{"POST", "/images/create?fromImage=--quiet", ""},
 		{"POST", "/images/-a/push?tag=1", ""},
 		{"POST", "/images/alpine/tag?repo=-x&tag=1", ""},
@@ -40,6 +45,21 @@ func TestNamesThatLookLikeOptionsAreRejected(t *testing.T) {
 	}
 	if calls := rec.Calls(); len(calls) != 0 {
 		t.Errorf("wslc was called: %q", calls)
+	}
+}
+
+func TestLooksLikeOption(t *testing.T) {
+	for _, before := range []string{"", " ", "  ", "\t", "\n", "\r\n", "\v", "\f", "\x00", "\u00a0", "\u2003", "\u3000", "\u200b", "\u2060", "\ufeff", "/", " / "} {
+		for _, option := range []string{"-", "-f", "--force", "--output=x"} {
+			if !looksLikeOption(before + option) {
+				t.Errorf("%q was accepted", before+option)
+			}
+		}
+	}
+	for _, name := range []string{"", " ", "web", "web-1", "web --force", "my-org/-app", " web -x", "_-x"} {
+		if looksLikeOption(name) {
+			t.Errorf("%q was rejected", name)
+		}
 	}
 }
 

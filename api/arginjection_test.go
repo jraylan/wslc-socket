@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,10 @@ import (
 // listed here.
 
 const canary = "--canary"
+
+// spaced would become several arguments, one of them an option, if anything
+// on the way to wslc split it or mishandled its quotes.
+const spaced = `web --canary" --canary \`
 
 // wslcFlags are the options the server passes, by whether they take a value.
 // wslc 3.0.5 was checked to consume the next argument as the value even if it
@@ -54,6 +59,24 @@ var wslcFlags = map[string]bool{
 // injectedOption reads a command line the way wslc does and returns the first
 // argument it would take for an option the server never meant to pass.
 func injectedOption(args []string) string {
+	opt, _ := scanArgs(args)
+	return opt
+}
+
+// brokenValue returns an argument that holds only a part of the spaced value.
+func brokenValue(args []string) string {
+	_, end := scanArgs(args)
+	for _, arg := range args[:end] {
+		inCSV := strings.ReplaceAll(spaced, `"`, `""`)
+		if strings.Contains(arg, canary) && !strings.Contains(arg, spaced) && !strings.Contains(arg, inCSV) {
+			return arg
+		}
+	}
+	return ""
+}
+
+// scanArgs also returns where the arguments meant for wslc itself end.
+func scanArgs(args []string) (injected string, end int) {
 	runsCommand := len(args) > 1 && args[0] == "container" && (args[1] == "create" || args[1] == "exec")
 	positionals := 0
 	for i := 0; i < len(args); i++ {
@@ -62,19 +85,19 @@ func injectedOption(args []string) string {
 			// The group and the verb count too. What follows the image or the
 			// container belongs to the command that runs inside it.
 			if positionals++; runsCommand && positionals == 3 {
-				return ""
+				return "", i + 1
 			}
 			continue
 		}
 		takesValue, known := wslcFlags[arg]
 		if !known {
-			return arg
+			return arg, i + 1
 		}
 		if takesValue {
 			i++
 		}
 	}
-	return ""
+	return "", len(args)
 }
 
 func TestInjectedOptionDetector(t *testing.T) {
@@ -94,6 +117,23 @@ func TestInjectedOptionDetector(t *testing.T) {
 	} {
 		if got := injectedOption(strings.Fields(line)); got != want {
 			t.Errorf("%s: got %q, want %q", line, got, want)
+		}
+	}
+}
+
+func TestBrokenValueDetector(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		broken bool
+	}{
+		{[]string{"container", "rm", spaced}, false},
+		{[]string{"container", "create", "--name", spaced, "alpine", "sh", canary}, false},
+		{[]string{"container", "create", "--mount", mountArg("bind", spaced, spaced, false), "alpine"}, false},
+		{append([]string{"container", "rm"}, strings.Fields(spaced)...), true},
+		{[]string{"container", "create", "--env", `web --canary`, "alpine"}, true},
+	} {
+		if got := brokenValue(tc.args); (got != "") != tc.broken {
+			t.Errorf("%q: got %q, want broken = %v", tc.args, got, tc.broken)
 		}
 	}
 }
@@ -173,6 +213,14 @@ func fill(v reflect.Value) {
 }
 
 func TestNoInputBecomesAWslcOption(t *testing.T) {
+	for name, payload := range map[string]string{"dash": canary, "spaces and quotes": spaced} {
+		t.Run(name, func(t *testing.T) { testNoInputBecomesAWslcOption(t, payload) })
+	}
+}
+
+func testNoInputBecomesAWslcOption(t *testing.T, payload string) {
+	inJSON, _ := json.Marshal(payload)
+	escaped := string(inJSON[1 : len(inJSON)-1])
 	queryKeys, bodyDecoders := inspectSources(t)
 
 	// Values that keep a handler going where a bare canary would end in an
@@ -180,7 +228,7 @@ func TestNoInputBecomesAWslcOption(t *testing.T) {
 	query := url.Values{}
 	for _, key := range queryKeys {
 		if !slices.Contains(nameQueryKeys, key) {
-			query.Set(key, canary)
+			query.Set(key, payload)
 		}
 	}
 	for key, value := range map[string]string{
@@ -190,7 +238,7 @@ func TestNoInputBecomesAWslcOption(t *testing.T) {
 		if !query.Has(key) {
 			t.Errorf("no handler reads the query parameter %q any more", key)
 		}
-		query.Set(key, value)
+		query.Set(key, strings.ReplaceAll(value, canary, escaped))
 	}
 
 	var create, createImage containerCreateRequest
@@ -221,8 +269,8 @@ func TestNoInputBecomesAWslcOption(t *testing.T) {
 
 	s, rec := newTestServer(t, fakewslc.Fake{
 		Stdout: `[{"Id":"cid","Name":"/web","Names":"web","State":{"Status":"exited"}}]`, SkipStdin: true})
-	execID := s.Store.RegisterExec(storage.ExecConfig{Container: "web", Cmd: []string{canary}, User: canary,
-		WorkingDir: canary, Env: []string{canary}, Tty: true, AttachStdin: true, AttachStdout: true, AttachStderr: true, Privileged: true})
+	execID := s.Store.RegisterExec(storage.ExecConfig{Container: "web", Cmd: []string{payload}, User: payload,
+		WorkingDir: payload, Env: []string{payload}, Tty: true, AttachStdin: true, AttachStdout: true, AttachStderr: true, Privileged: true})
 	srv := httptest.NewServer(s.engine)
 	defer srv.Close()
 
@@ -230,6 +278,14 @@ func TestNoInputBecomesAWslcOption(t *testing.T) {
 	seen := 0
 	send := func(method, path string, q url.Values, body string) (reached bool) {
 		t.Helper()
+		body = strings.ReplaceAll(body, canary, escaped)
+		if !q.Has("stream") { // or stats would never end
+			q = maps.Clone(q)
+			if q == nil {
+				q = url.Values{}
+			}
+			q.Set("stream", "0")
+		}
 		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -245,6 +301,11 @@ func TestNoInputBecomesAWslcOption(t *testing.T) {
 		for _, call := range calls[seen:] {
 			if opt := injectedOption(call); opt != "" {
 				t.Errorf("%s %s?%s %s\n  wslc would read %q as an option: %q", method, path, q.Encode(), body, opt, call)
+			}
+			if payload == spaced {
+				if arg := brokenValue(call); arg != "" {
+					t.Errorf("%s %s?%s %s\n  value was split into %q: %q", method, path, q.Encode(), body, arg, call)
+				}
 			}
 		}
 		reached = len(calls) > seen
@@ -291,12 +352,15 @@ func TestNoInputBecomesAWslcOption(t *testing.T) {
 			}
 		}
 		for _, p := range params {
-			for _, v := range []string{canary, "%2D%2Dcanary", "/" + canary, canary + "/a/b", canary + "=C:%5Cx"} {
+			for _, v := range []string{canary, "%2D%2Dcanary", "/" + canary, canary + "/a/b", canary + "=C:%5Cx", url.PathEscape(spaced)} {
+				if (payload == spaced) != (v == url.PathEscape(spaced)) {
+					continue
+				}
 				send(route.Method, expand(p, v), nil, plain[0])
 			}
 		}
 		for _, key := range nameQueryKeys {
-			send(route.Method, expand("", ""), url.Values{key: {"ok", canary}}, plain[0])
+			send(route.Method, expand("", ""), url.Values{key: {payload, payload}}, plain[0])
 		}
 	}
 

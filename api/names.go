@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 )
@@ -18,7 +19,7 @@ var nameQueryKeys = []string{"name", "names", "fromImage", "repo", "term"}
 // and wslc has no "--" separator to protect them with.
 func rejectOptionNames(c *gin.Context, names ...string) (rejected bool) {
 	for _, name := range names {
-		if strings.HasPrefix(name, "-") {
+		if looksLikeOption(name) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"message": fmt.Sprintf("invalid name %q: must not start with a dash", name),
 			})
@@ -28,13 +29,22 @@ func rejectOptionNames(c *gin.Context, names ...string) (rejected bool) {
 	return false
 }
 
+// looksLikeOption ignores blanks, invisible characters and slashes in front of
+// the dash. wslc 3.0.5 takes " --all" for a (bad) name, but that would change
+// if anything between here and there trimmed it.
+func looksLikeOption(name string) bool {
+	return strings.HasPrefix(strings.TrimLeftFunc(name, func(r rune) bool {
+		return r == '/' || unicode.IsSpace(r) || !unicode.IsPrint(r)
+	}), "-")
+}
+
 // checkRequestNames covers the names in the URL for every route. Handlers that
 // take one from the request body check it with rejectOptionNames.
 func checkRequestNames(c *gin.Context) {
 	if rel, ok := stripAPIVersion(c.Request.URL.Path); ok {
 		// rel is /<kind>/<name>[/...], and an image name may hold slashes.
 		_, name, _ := strings.Cut(strings.TrimLeft(rel, "/"), "/")
-		if rejectOptionNames(c, strings.TrimLeft(name, "/")) {
+		if rejectOptionNames(c, name) {
 			return
 		}
 	}
