@@ -1075,6 +1075,12 @@ func (s *Server) containerLogs(c *gin.Context) {
 	if wantStderr {
 		cmd.Stderr = stdFrameWriter{mu: &mu, w: c.Writer, stream: 2, flusher: flusher}
 	}
+	// wslc reports its own failures on stderr as well, so keep the end of it
+	// when the client didn't ask for that stream.
+	var errTail tailBuffer
+	if !wantStderr {
+		cmd.Stderr = &errTail
+	}
 
 	// Hold mu across cmd.Start and header flush so early output from the child
 	// process cannot race ahead of setting Content-Type and HTTP 200.
@@ -1094,6 +1100,12 @@ func (s *Server) containerLogs(c *gin.Context) {
 
 	if err := cmd.Wait(); err != nil && c.Request.Context().Err() == nil {
 		slog.Debug("logs ended", "container", name, "err", err)
+		if !wantStderr {
+			// The 200 is long gone. Like dockerd, report the failure as a
+			// stderr frame instead of ending as if the log were complete.
+			msg := fmt.Sprintf("Error grabbing logs: %v: %s\n", err, errTail.String())
+			_, _ = stdFrameWriter{mu: &mu, w: c.Writer, stream: 2, flusher: flusher}.Write([]byte(msg))
+		}
 	}
 }
 

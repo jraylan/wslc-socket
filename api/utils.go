@@ -186,6 +186,21 @@ func containerRowName(o map[string]any) string {
 	return ""
 }
 
+// tailBuffer keeps the last tailBufferSize bytes written to it.
+type tailBuffer struct{ b []byte }
+
+const tailBufferSize = 1024
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.b = append(t.b, p[max(0, len(p)-tailBufferSize):]...)
+	t.b = t.b[max(0, len(t.b)-tailBufferSize):]
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	return strings.TrimSpace(strings.ToValidUTF8(string(t.b), ""))
+}
+
 // spoolTempFile copies r into a temporary file rewound to offset 0. wslc
 // fails with unexpected EOF on larger tar streams when reading stdin from a
 // pipe on Windows; passing an *os.File hands a real file handle to the child.
