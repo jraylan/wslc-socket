@@ -86,6 +86,9 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 
 	s.engine.Use(func(c *gin.Context) {
 		writeDefaultHeader(c.Header)
+		if checkRequestNames(c); c.IsAborted() {
+			return
+		}
 		s.resumeAutoRemove(c.Request.URL.Path)
 		if s.reaper != nil {
 			if sid := strings.TrimSpace(c.GetHeader(testcontainersSessionHeader)); sid != "" {

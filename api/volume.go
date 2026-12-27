@@ -50,6 +50,9 @@ func (s *Server) volumeCreate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if rejectOptionNames(c, req.Name) {
+		return
+	}
 	opts := []string{}
 	if req.Driver != "" && req.Driver != "local" {
 		opts = append(opts, "--driver", req.Driver)

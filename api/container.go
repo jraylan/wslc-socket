@@ -430,6 +430,9 @@ func (s *Server) containersCreate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "Image must not be empty"})
 		return
 	}
+	if rejectOptionNames(c, req.Image) {
+		return
+	}
 	name := c.Query("name")
 	if name == "" {
 		name = randomContainerName()

@@ -85,6 +85,9 @@ func (s *Server) networkCreate(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if rejectOptionNames(c, req.Name) {
+		return
+	}
 	opts := []string{}
 	if req.Driver != "" && req.Driver != "bridge" {
 		opts = append(opts, "--driver", req.Driver)
@@ -173,6 +176,9 @@ func (s *Server) networkConnect(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
+	if rejectOptionNames(c, req.Container) {
+		return
+	}
 	containerName := s.lookupContainerName(req.Container)
 	opts := []string{}
 	if aliases, ok := req.EndpointConfig["Aliases"].([]any); ok {
@@ -199,6 +205,9 @@ func (s *Server) networkDisconnect(c *gin.Context) {
 	}
 	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	if rejectOptionNames(c, req.Container) {
 		return
 	}
 	containerName := s.lookupContainerName(req.Container)
