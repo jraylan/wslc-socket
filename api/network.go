@@ -214,12 +214,9 @@ func (s *Server) networkDisconnect(c *gin.Context) {
 }
 
 func (s *Server) networksPrune(c *gin.Context) {
-	if c.Request.Method != "POST" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
+	out, ok := s.runPrune(c, []string{"until", "label", "label!"}, s.WSL.NetworkPrune)
+	if !ok {
 		return
 	}
-	_, _ = s.WSL.NetworkPrune("--force")
-	c.JSON(http.StatusOK, gin.H{
-		"NetworksDeleted": []string{},
-	})
+	c.JSON(http.StatusOK, gin.H{"NetworksDeleted": parsePrunedItems(out)})
 }
