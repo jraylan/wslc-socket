@@ -43,7 +43,7 @@ func (s *Server) containersList(c *gin.Context) {
 		return
 	}
 	objs, _ := parseJSONLines(out)
-	if objs == nil {
+	if len(objs) == 0 {
 		c.JSON(http.StatusOK, []any{})
 		return
 	}
