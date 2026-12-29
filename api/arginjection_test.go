@@ -39,7 +39,7 @@ const spaced = `web --canary" --canary \`
 // wslc 3.0.5 was checked to consume the next argument as the value even if it
 // starts with a dash. Check that again before adding an option here.
 var wslcFlags = map[string]bool{
-	"--alias": true, "--build-arg": true, "--cap-add": true, "--cap-drop": true, "--cpus": true,
+	"--build-arg": true, "--cap-add": true, "--cap-drop": true, "--cpus": true,
 	"--driver": true, "--entrypoint": true, "--env": true, "--file": true, "--filter": true,
 	"--format": true, "--gateway": true, "--health-cmd": true, "--health-interval": true,
 	"--health-retries": true, "--health-start-period": true, "--health-timeout": true,
