@@ -3,10 +3,36 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wslc-socket/common"
 )
+
+// addNetworkIDs sets the NetworkID of every endpoint in the given maps, which
+// are keyed by network name. wslc reports only the name.
+func (s *Server) addNetworkIDs(containers ...map[string]any) error {
+	if !slices.ContainsFunc(containers, func(networks map[string]any) bool { return len(networks) > 0 }) {
+		return nil
+	}
+	out, err := s.WSL.NetworkList("--no-trunc", "--format", "json")
+	if err != nil {
+		return err
+	}
+	objs, _ := parseJSONLines(out)
+	ids := make(map[string]string, len(objs))
+	for _, o := range objs {
+		ids[str(o["Name"])] = str(o["ID"])
+	}
+	for _, networks := range containers {
+		for name, v := range networks {
+			if ep, ok := v.(map[string]any); ok && str(ep["NetworkID"]) == "" && ids[name] != "" {
+				ep["NetworkID"] = ids[name]
+			}
+		}
+	}
+	return nil
+}
 
 func (s *Server) networksList(c *gin.Context) {
 	writeDefaultHeader(c.Header)
