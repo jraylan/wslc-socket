@@ -2,12 +2,15 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net/http"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -112,18 +115,26 @@ func (s *Server) events(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": "streaming unsupported"})
+		return
+	}
+	filters, err := parseFilters(c.Query("filters"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	args, err := eventArgs(c.Query("since"), c.Query("until"), filters)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
 
-	// wslc events streams one JSON object per line. We translate each
-	// line to a Docker event shape and forward.
-	// Since the WSLContainer.buildCmd buffers stdout, we exec wslc.exe
-	// directly here for streaming.
-	cmd := s.WSL.CommandContext(c.Request.Context(), "events")
+	// WSLContainer.buildCmd buffers stdout, so run wslc directly to stream it.
+	cmd := s.WSL.CommandContext(c.Request.Context(), args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -133,65 +144,115 @@ func (s *Server) events(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	defer cmd.Wait()
+	defer func() {
+		if err := cmd.Wait(); err != nil && c.Request.Context().Err() == nil {
+			slog.Warn("wslc events ended", "err", err, "stderr", strings.TrimSpace(stderr.String()))
+		}
+	}()
+
+	// Docker clients take the response header as the sign that they are
+	// subscribed. `docker stats` waits for it before it reads anything else,
+	// so it must not wait for the first event.
+	c.Header("Content-Type", "application/json")
+	c.Status(http.StatusOK)
+	c.Writer.WriteHeaderNow()
+	flusher.Flush()
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		raw := scanner.Bytes()
-		var wslcEvt map[string]any
-		if err := json.Unmarshal(raw, &wslcEvt); err != nil {
+		var in wslcEvent
+		if err := json.Unmarshal(scanner.Bytes(), &in); err != nil {
+			slog.Debug("skipped an event", "line", scanner.Text(), "err", err)
 			continue
 		}
-		evt := s.translateEvent(wslcEvt)
-		b, _ := json.Marshal(evt)
-		b = append(b, '\n')
-		c.Writer.Write(b)
+		id := s.eventActorID(in)
+		if wanted := filters["container"]; len(wanted) > 0 && !slices.ContainsFunc(wanted, func(v string) bool {
+			return strings.HasPrefix(id, v) || strings.HasPrefix(in.Actor.Attributes["name"], v)
+		}) {
+			continue
+		}
+		b, _ := json.Marshal(translateEvent(in, id))
+		c.Writer.Write(append(b, '\n'))
 		flusher.Flush()
 	}
 }
 
-func (s *Server) translateEvent(in map[string]any) gin.H {
-	now := time.Now()
-	typ := str(in["Type"])
-	if typ == "" {
-		typ = "container"
-	}
-	action := str(in["Action"])
-	if action == "" {
-		action = "create"
-	}
-	actorID := str(in["Id"])
-	if actorID == "" {
-		if actor, ok := in["Actor"].(map[string]any); ok {
-			actorID = str(actor["ID"])
+// eventArgs builds the wslc command for GET /events. wslc prints a table unless
+// asked for JSON, and it takes the same timestamps and filters as Docker.
+//
+// The container filter stays here: clients send our container IDs, which wslc
+// does not know, and the name may be gone from the store by the time somebody
+// asks for the events of a removed container.
+func eventArgs(since, until string, filters map[string][]string) ([]string, error) {
+	if since == "" {
+		// The header goes out before wslc listens. Asking for everything from
+		// now on covers the events in between.
+		now := time.Now()
+		since = fmt.Sprintf("%d.%09d", now.Unix(), now.Nanosecond())
+		if until != "" {
+			since = "0" // like Docker; wslc would start now and find nothing
 		}
 	}
-	if actorID == "" {
-		actorID = str(in["Name"])
+	args := []string{"events", "--format", "json", "--since", since}
+	if until != "" {
+		args = append(args, "--until", until)
 	}
-	// If the wslc event carries a wslc name, promote it to a synthetic
-	// Docker ID (sha256(name)). If it already looks like a 64-char hex
-	// Docker ID, leave it alone.
-	if !isHexID(actorID) && actorID != "" {
-		s.Store.Register(actorID)
-		actorID = common.Sha256Hex(actorID)
+	if strings.HasPrefix(since, "-") || strings.HasPrefix(until, "-") {
+		return nil, errors.New("invalid timestamp")
 	}
-	ts := str(in["time"])
-	if ts == "" {
-		ts = strconv.FormatInt(now.Unix(), 10)
+	for _, k := range slices.Sorted(maps.Keys(filters)) {
+		if k == "container" {
+			continue
+		}
+		for _, v := range filters[k] {
+			args = append(args, "--filter", k+"="+v)
+		}
 	}
-	return gin.H{
-		"status":   action,
-		"id":       actorID,
-		"from":     str(in["Image"]),
-		"Type":     typ,
-		"Action":   action,
-		"Actor":    gin.H{"ID": actorID, "Attributes": in["Attributes"]},
+	return args, nil
+}
+
+// wslcEvent is a line of `wslc events --format json`. It has the shape of a
+// Docker event, except that containers carry wslc's own ID.
+type wslcEvent struct {
+	Type   string `json:"Type"`
+	Action string `json:"Action"`
+	From   string `json:"from"`
+	Actor  struct {
+		ID         string            `json:"ID"`
+		Attributes map[string]string `json:"Attributes"`
+	} `json:"Actor"`
+	Time     int64 `json:"time"`
+	TimeNano int64 `json:"timeNano"`
+}
+
+// eventActorID returns the ID that list, create and inspect report for the
+// container of an event, so clients can match the two.
+func (s *Server) eventActorID(in wslcEvent) string {
+	name := in.Actor.Attributes["name"]
+	if in.Type != "container" || name == "" {
+		return in.Actor.ID
+	}
+	if in.Action == "destroy" {
+		return common.Sha256Hex(name)
+	}
+	return s.Store.Register(name)
+}
+
+func translateEvent(in wslcEvent, id string) gin.H {
+	evt := gin.H{
+		"Type":     in.Type,
+		"Action":   in.Action,
+		"Actor":    gin.H{"ID": id, "Attributes": in.Actor.Attributes},
 		"scope":    "local",
-		"time":     ts,
-		"timeNano": now.UnixNano(),
+		"time":     in.Time,
+		"timeNano": in.TimeNano,
 	}
+	if in.Type == "container" {
+		// Deprecated in the API, but older clients still read them.
+		evt["status"], evt["id"], evt["from"] = in.Action, id, in.From
+	}
+	return evt
 }
 
 // systemDf answers GET /system/df in the API's current shape (v1.53 and

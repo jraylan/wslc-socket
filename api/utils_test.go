@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -35,24 +34,6 @@ func TestDockerStdioFrame(t *testing.T) {
 	empty := dockerStdioFrame(1, nil)
 	if len(empty) != 8 || binary.BigEndian.Uint32(empty[4:8]) != 0 {
 		t.Errorf("empty frame = %v", empty)
-	}
-}
-
-func TestIsHexID(t *testing.T) {
-	cases := map[string]bool{
-		common.Sha256Hex("x"):   true,
-		strings.Repeat("a", 64): true,
-		strings.Repeat("A", 64): false, // uppercase is not a Docker ID
-		strings.Repeat("a", 63): false,
-		strings.Repeat("a", 65): false,
-		strings.Repeat("g", 64): false,
-		"":                      false,
-		"web":                   false,
-	}
-	for in, want := range cases {
-		if got := isHexID(in); got != want {
-			t.Errorf("isHexID(%q) = %v, want %v", in, got, want)
-		}
 	}
 }
 
