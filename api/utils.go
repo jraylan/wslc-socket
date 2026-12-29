@@ -87,20 +87,6 @@ func dockerStdioFrame(streamType byte, payload []byte) []byte {
 	return append(hdr, payload...)
 }
 
-// isHexID reports whether s is a 64-character lowercase hex string, which
-// is the shape of Docker container/image IDs.
-func isHexID(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, r := range s {
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
 // parseJSONLines parses either a JSON array or newline-delimited JSON
 // objects from a wslc `ls --format json` output buffer.
 func parseJSONLines(out string) ([]map[string]any, error) {

@@ -540,28 +540,6 @@ func TestVolumesList(t *testing.T) {
 	}
 }
 
-func TestTranslateEvent(t *testing.T) {
-	s, _ := newTestServer(t, fakewslc.Fake{})
-
-	evt := s.translateEvent(map[string]any{"Name": "web", "Action": "start", "Image": "nginx", "time": "100"})
-	wantID := common.Sha256Hex("web")
-	if evt["id"] != wantID || evt["Action"] != "start" || evt["Type"] != "container" || evt["time"] != "100" {
-		t.Errorf("event = %v", evt)
-	}
-	if name, ok := s.Store.Name(wantID); !ok || name != "web" {
-		t.Error("event name not registered in store")
-	}
-
-	hex := common.Sha256Hex("already-an-id")
-	evt = s.translateEvent(map[string]any{"Actor": map[string]any{"ID": hex}, "Type": "image"})
-	if evt["id"] != hex {
-		t.Errorf("hex id rewritten to %v", evt["id"])
-	}
-	if evt["Action"] != "create" || evt["Type"] != "image" {
-		t.Errorf("defaults wrong: %v", evt)
-	}
-}
-
 // act uploads its step files (SUMMARY.md, pathcmd.txt, ...) with PUT archive.
 // The tar must reach wslc on stdin, otherwise wslc copies the .tar file itself
 // and the following GET fails with "Could not find the file".
