@@ -3,6 +3,7 @@ package api
 import (
 	"maps"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/jraylan/wslc-socket/internal/fakewslc"
@@ -108,9 +109,17 @@ func TestContainersAreNotReportedIncompletely(t *testing.T) {
 		routes := maps.Clone(networkRoutes)
 		delete(routes, "network ls --no-trunc")
 		routes[tc.broken] = fakewslc.Fake{Stderr: "broken", ExitCode: 1}
-		s, _ := newTestServer(t, fakewslc.Fake{Routes: routes})
+		s, rec := newTestServer(t, fakewslc.Fake{Routes: routes})
 		if w := do(s, http.MethodGet, tc.path, ""); w.Code != http.StatusInternalServerError {
 			t.Errorf("%s, %s broken: status %d, want 500: %s", tc.path, tc.broken, w.Code, w.Body)
+		}
+		if tc.broken != "container inspect" {
+			continue
+		}
+		// It may have failed for a container that was just being removed.
+		isList := func(call []string) bool { return call[1] == "ls" }
+		if n := len(rec.Calls()) - len(slices.DeleteFunc(rec.Calls(), isList)); n != 2 {
+			t.Errorf("listed %d times, want a second try: %q", n, rec.Calls())
 		}
 	}
 }

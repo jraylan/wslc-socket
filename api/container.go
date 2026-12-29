@@ -37,15 +37,26 @@ func (s *Server) containersList(c *gin.Context) {
 	if c.Query("all") == "1" || c.Query("all") == "true" {
 		opts = append(opts, "--all")
 	}
-	out, err := s.WSL.ContainerList(opts...)
+	result, err := s.listContainers(opts)
+	if err != nil {
+		// Inspecting fails as a whole if a container is removed at that moment.
+		result, err = s.listContainers(opts)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	c.JSON(http.StatusOK, result)
+}
+
+func (s *Server) listContainers(opts []string) ([]gin.H, error) {
+	out, err := s.WSL.ContainerList(opts...)
+	if err != nil {
+		return nil, err
+	}
 	objs, _ := parseJSONLines(out)
 	if len(objs) == 0 {
-		c.JSON(http.StatusOK, []any{})
-		return
+		return []gin.H{}, nil
 	}
 	names := make([]string, 0, len(objs))
 	rows := make(map[string]gin.H, len(objs))
@@ -64,8 +75,7 @@ func (s *Server) containersList(c *gin.Context) {
 		rows[name] = normalizeContainerSummary(o)
 	}
 	if err := s.completeSummaries(names, rows); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
+		return nil, err
 	}
 	result := make([]gin.H, 0, len(rows))
 	for _, name := range names {
@@ -73,7 +83,7 @@ func (s *Server) containersList(c *gin.Context) {
 			result = append(result, row)
 		}
 	}
-	c.JSON(http.StatusOK, result)
+	return result, nil
 }
 
 // completeSummaries adds what `wslc container ls` leaves out or cuts short: the
